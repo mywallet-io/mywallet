@@ -3,13 +3,15 @@ import type { ApiNetwork, ApiWalletInfo } from '../../../types';
 import type { ApiTonWalletVersion } from '../types';
 import type { AccountState, AddressBook, MetadataMap, WalletState, WalletVersion } from './types';
 
-import { TONCENTER_ACTIONS_VERSION } from '../../../../config';
+import { TONCENTER_EXTRA_ACTION_TYPE } from '../../../../config';
 import { buildTxId } from '../../../../util/activities';
-import { fetchJson } from '../../../../util/fetch';
+import { fetchJson, type FetchOptions } from '../../../../util/fetch';
 import { buildCollectionByKey, split } from '../../../../util/iteratees';
 import { toRawAddress } from '../util/tonCore';
 import { getEnvironment } from '../../../environment';
 import { NETWORK_CONFIG } from '../constants';
+
+type TonWalletInfo = ApiWalletInfo & { hasPublishedReserveKeys?: boolean };
 
 const ADDRESS_BOOK_CHUNK_SIZE = 128;
 const VERSION_MAP: Record<WalletVersion, ApiTonWalletVersion> = {
@@ -60,7 +62,7 @@ export async function getWalletInfos(
   addresses: string[],
   signal?: AbortSignal,
   demand?: FetchDemand,
-): Promise<Record<string, ApiWalletInfo>> {
+): Promise<Record<string, TonWalletInfo>> {
   const { wallets: states, address_book: addressBook } = await callToncenterV3<{
     address_book: AddressBook;
     wallets: WalletState[];
@@ -85,12 +87,13 @@ export async function getWalletInfos(
   }));
 }
 
-function buildWalletInfo(state: WalletState, addressBook: AddressBook): ApiWalletInfo {
+function buildWalletInfo(state: WalletState, addressBook: AddressBook): TonWalletInfo {
   return {
     address: addressBook[state.address].user_friendly,
     version: 'wallet_type' in state ? VERSION_MAP[state.wallet_type] : undefined,
     balance: BigInt(state.balance),
     isInitialized: state.status === 'active',
+    hasPublishedReserveKeys: typeof state.pq_keys_published === 'boolean' ? state.pq_keys_published : undefined,
     isSignatureAllowed: 'is_signature_allowed' in state ? state.is_signature_allowed : undefined,
     seqno: 'seqno' in state ? state.seqno : 0,
     lastTxId: state.last_transaction_hash ? buildTxId(state.last_transaction_hash) : undefined,
@@ -133,6 +136,7 @@ export function callToncenterV3<T = any>(
   data?: AnyLiteral,
   signal?: AbortSignal,
   demand?: FetchDemand,
+  retryPolicy?: Pick<FetchOptions, 'retries' | 'timeouts'>,
 ) {
   const url = `${NETWORK_CONFIG[network].toncenterUrl}/api/v3${path}`;
 
@@ -144,7 +148,7 @@ export function callToncenterV3<T = any>(
     headers: getToncenterHeaders(network),
     cache: 'no-store',
     signal,
-  }, { demand }) as Promise<T>;
+  }, { ...retryPolicy, demand }) as Promise<T>;
 }
 
 export function getToncenterHeaders(network: ApiNetwork) {
@@ -154,6 +158,6 @@ export function getToncenterHeaders(network: ApiNetwork) {
   return {
     ...apiHeaders,
     ...(apiKey && { 'X-Api-Key': apiKey }),
-    'X-Actions-Version': TONCENTER_ACTIONS_VERSION,
+    'X-Actions-Version': TONCENTER_EXTRA_ACTION_TYPE,
   };
 }

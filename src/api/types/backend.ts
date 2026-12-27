@@ -2,7 +2,8 @@ import type { DieselStatus } from '../../global/types';
 import type { AgentProtocolVersion } from '../../util/agent/agentOverride';
 import type { StakingPoolConfig } from '../chains/ton/contracts/JettonStaking/StakingPool';
 import type { ApiTonWalletVersion } from '../chains/ton/types';
-import type { ApiChain, ApiCountryCode, ApiLoyaltyType, ApiMwCardType, ApiTokenWithPrice } from './misc';
+import type { ApiAddonBackendConfigFields } from './addons';
+import type { ApiChain, ApiCountryCode, ApiLoyaltyType, ApiMyWalletCardType, ApiTokenWithPrice } from './misc';
 
 export type ApiTokenPriceDetails = Pick<
   ApiTokenWithPrice, 'tokenId' | 'type' | 'priceUsd' | 'percentChange24h' | 'localizedName' | 'precision'
@@ -59,7 +60,7 @@ export interface ApiTokenVolume {
 export type ApiSwapDexRouterLabel = 'dedust-router-v2' | 'omniston' | 'jupiter' | 'uniswap' | 'lifi' | 'layerzero';
 
 export type ApiSwapDexLabel = 'dedust' | 'ston';
-export type ApiSwapCexLabel = 'changelly' | 'near-intents';
+export type ApiSwapCexLabel = 'changelly' | 'near-intents' | 'relay';
 /** Which venue priced the swap. Independent of whether the two tokens share a chain. */
 export type ApiSwapRouteType = 'dex' | 'cex';
 export type ApiSwapFeeMode = 'extra' | 'included';
@@ -330,6 +331,7 @@ export type ApiSwapAsset = {
   decimals: number;
   precision?: number;
   isPopular: boolean;
+  isImported?: boolean;
   priceUsd: number;
   priceUsdForTrade?: number;
   image?: string;
@@ -383,6 +385,11 @@ export type ApiSwapHistoryItem = BaseApiSwapHistoryItem & {
    * and hands it back, which keeps the polling of pending swaps asking about it.
    */
   perpsDeposit?: { activityId: string };
+  /**
+   * The swap of a route hop the app gave up before it sent anything, which another swap took over: it never shows, and
+   * the swap that took over stands for the exchange
+   */
+  isReplaced?: true;
   /** Provider settlement is separate from the requested token and quoted amount. */
   layerzero?: { quoteId: string; status?: string };
   lifi?: {
@@ -550,7 +557,14 @@ export type ApiVestingInfo = {
 export type ApiCardInfo = {
   all: number;
   notMinted: number;
+  /** Added by the SDK when this tier is empty and the campaign has another wave. */
+  isAwaitingWave?: boolean;
+  /** In units of the payment token, already discounted when `discount.isApplied` */
   price: number;
+  /** Only present for native GRAM, which has no jetton master */
+  paymentTokenId?: 'ton:native';
+  /** Only for USD₮, the jetton master as in its token id, without the testnet flag */
+  tokenAddress?: string;
   /** Mint start time as an ISO 8601 UTC date-time string. */
   startsAt?: string;
   discount?: {
@@ -560,13 +574,41 @@ export type ApiCardInfo = {
   };
 };
 
-export type ApiCardsInfo = Record<ApiMwCardType, ApiCardInfo>;
+export type ApiCardsInfo = Record<ApiMyWalletCardType, ApiCardInfo>;
 
 export type ApiAccountConfig = {
   cardsInfo?: ApiCardsInfo;
+  testCardReturns?: {
+    ownerAddress: string;
+    nftAddresses: string[];
+    /** Unix time in milliseconds */
+    expiresAt: number;
+  };
+  cardMintWave?: {
+    mintId: number;
+    current: number;
+    total: number;
+    remaining: number;
+    nextPrices?: Partial<Record<ApiMyWalletCardType, number>>;
+  };
   activePromotion?: ApiPromotion;
   infoBanners?: ApiInfoBannerPromotion[];
   isMfaEnabled?: boolean;
+  /**
+   * How long, in milliseconds, the clients spread their account-config requests when a mint countdown ends. The SDK
+   * takes it from 0 to 60 000, keeps the last one it got, and falls back to its default without it.
+   */
+  mintStartPollJitterMs?: number;
+  /**
+   * How often, in milliseconds, a focused client polls the account config while the backend sends this. The SDK takes
+   * it from 15 000 to 300 000 and polls at its own pace without it.
+   */
+  accountConfigPollIntervalMs?: number;
+  /**
+   * Whether a wallet short of TON may pay for a card gaslessly, with the network fee taken in the payment token.
+   * A switch for the mint alone, on top of the token's own gasless support. Absent means no.
+   */
+  isMintGaslessEnabled?: boolean;
 };
 
 export type ApiSwapVersion = 2 | 3;
@@ -601,7 +643,12 @@ export type ApiInfoBannerPromotion = {
     description: string;
     actionButton: {
       title: string;
-    } & ({ onClickAction: 'openEarn' } | {
+    } & ({
+      onClickAction: 'openEarn' | 'openAppStore' | 'openMintCardModal';
+    } | {
+      onClickAction: 'openInAppBrowser';
+      url: string;
+    } | {
       onClickAction: 'unstakeForeign';
       chain: ApiChain;
       providerName: string;
@@ -649,7 +696,7 @@ export type ApiAgentSupportEntryPoint =
   | 'agentChatListHint'
   | 'agentChatListHeadset';
 
-export type ApiBackendConfig = {
+export type ApiBackendConfig = ApiAddonBackendConfigFields & {
   isLimited: boolean;
   /** Narrower than `isLimited`: covers only swaps and the on-ramp. Absent on older backends */
   isSwapAndOnRampLimited?: boolean;
@@ -664,6 +711,7 @@ export type ApiBackendConfig = {
   // (retry-break on deterministic 4xx). Absent/false = safe legacy behavior. Global kill switch.
   isNegVerdictCacheEnabled?: boolean;
   isTonConnectAnalyticsEnabled?: boolean;
+  isTinyAsrEnabled?: boolean;
   swapVersion?: ApiSwapVersion;
   seasonalTheme?: 'newYear' | 'valentine';
   knowledgeBaseVersion?: string;
@@ -684,6 +732,8 @@ export type ApiBackendConfig = {
    * nothing.
    */
   perpsRegionAccess?: 'available' | 'close_only' | 'restricted';
+  /** The text at the end of Futures Home by language code. `en` serves the languages the backend does not name. */
+  futuresFootnote?: Record<string, string>;
   /**
    * Whether the wallet loads the account data through the backend transport: only `true` turns it on. The SDK reports
    * it in `updateConfig`, and the app switches the SDK (`setIsTransportEnabled`).

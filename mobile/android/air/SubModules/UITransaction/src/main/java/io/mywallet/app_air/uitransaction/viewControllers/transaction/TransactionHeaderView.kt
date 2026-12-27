@@ -11,7 +11,6 @@ import android.text.style.RelativeSizeSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
-import android.widget.Space
 import androidx.core.view.isVisible
 import androidx.core.view.updateLayoutParams
 import io.mywallet.app_air.uicomponents.R as UIComponentsR
@@ -22,7 +21,6 @@ import io.mywallet.app_air.uicomponents.drawable.WRippleDrawable
 import io.mywallet.app_air.uicomponents.extensions.dp
 import io.mywallet.app_air.uicomponents.extensions.setPaddingDp
 import io.mywallet.app_air.uicomponents.extensions.styleDots
-import io.mywallet.app_air.uicomponents.extensions.unspecified
 import io.mywallet.app_air.uicomponents.helpers.AddressPopupHelpers
 import io.mywallet.app_air.uicomponents.helpers.WFont
 import io.mywallet.app_air.uicomponents.helpers.adaptiveFontSize
@@ -46,7 +44,6 @@ import io.mywallet.app_air.walletcontext.utils.CoinUtils
 import io.mywallet.app_air.walletcontext.utils.colorWithAlpha
 import io.mywallet.app_air.walletcore.TONCOIN_TOKEN_ID
 import io.mywallet.app_air.walletcore.WalletCore
-import io.mywallet.app_air.walletcore.balanceDecimalsCount
 import io.mywallet.app_air.walletcore.models.blockchain.MBlockchain
 import io.mywallet.app_air.walletcore.moshi.ApiTransactionStatus
 import io.mywallet.app_air.walletcore.moshi.ApiTransactionType
@@ -70,11 +67,12 @@ class TransactionHeaderView(
     private val sizeSpan = RelativeSizeSpan(28f / 36f)
     private val colorSpan = WForegroundColorSpan()
     private val isGramTransfer: Boolean
-        get() = ApplicationContextHolder.isGramApp &&
+        get() = ApplicationContextHolder.isGramWallet &&
             (transaction as? MApiTransaction.Transaction)?.let {
                 it.tokenId == TONCOIN_TOKEN_ID &&
                     it.type == null &&
                     it.nft == null &&
+                    it.reserveKeyRegistration == null &&
                     !it.isScam &&
                     it.status != ApiTransactionStatus.FAILED
             } == true
@@ -127,21 +125,13 @@ class TransactionHeaderView(
         }
     }
 
-    private val addressSpace = Space(context).apply {
-        id = generateViewId()
-    }
-
     override fun setupViews() {
         super.setupViews()
         reloadData()
 
-        addressLabel.measure(0.unspecified, 0.unspecified)
-        val addressLabelTranslation = addressLabel.measuredHeight
-        addressLabel.translationY = addressLabelTranslation.toFloat()
         val iconSize = if (isGramTransfer) 120.dp else 82.dp
         addView(iconContainer, LayoutParams(iconSize, iconSize))
         addView(amountContainerView)
-        addView(addressSpace, LayoutParams(LayoutParams.WRAP_CONTENT, addressLabelTranslation))
         addView(addressLabel)
 
         setConstraints {
@@ -151,9 +141,8 @@ class TransactionHeaderView(
             topToBottom(amountContainerView, iconContainer, if (isGramTransfer) -8f else 20f)
             toCenterX(amountContainerView, 8f)
 
-            bottomToTop(addressLabel, addressSpace)
-            topToBottom(addressSpace, amountContainerView, 2f)
-            toBottom(addressSpace)
+            topToBottom(addressLabel, amountContainerView, 2f)
+            toBottom(addressLabel)
             toCenterX(addressLabel)
         }
 
@@ -217,7 +206,7 @@ class TransactionHeaderView(
                 transaction.amount.toString(
                     decimals = token.decimals,
                     currency = token.symbol,
-                    currencyDecimals = transaction.amount.balanceDecimalsCount(token),
+                    currencyDecimals = transaction.displayAmountDecimals(token),
                     showPositiveSign = true,
                     forceCurrencyToRight = true,
                     rounding = RoundingMode.DOWN
@@ -242,7 +231,11 @@ class TransactionHeaderView(
             tokenIconView.setImageDrawable(null)
         }
 
-        if (transaction.shouldShowTransactionAddress) {
+        if (transaction.reserveKeyRegistration != null) {
+            addressLabel.text = reserveKeyNote(transaction)
+            addressLabel.gravity = Gravity.CENTER
+            addressLabel.setPaddingDp(24, 16, 24, 4)
+        } else if (transaction.shouldShowTransactionAddress) {
             val fullAddress =
                 if (transaction.isIncoming) transaction.fromAddress else transaction.toAddress
             peerAddress = fullAddress
@@ -354,7 +347,37 @@ class TransactionHeaderView(
 
         val hasTextUnderIcon = !transaction.hidesAmount || !addressLabel.text.isNullOrEmpty()
         addressLabel.isVisible = hasTextUnderIcon
-        addressSpace.isVisible = hasTextUnderIcon
+    }
+
+    // The record moves no money, so the sheet says what it did in place of an amount
+    private fun reserveKeyNote(transaction: MApiTransaction.Transaction): CharSequence {
+        val title = LocaleController.getString(
+            when {
+                transaction.isPendingForUser() -> "\$qp_pending"
+                transaction.status == ApiTransactionStatus.FAILED -> "\$qp_history_not_added"
+                else -> "\$qp_history_added"
+            }
+        )
+        return SpannableStringBuilder(title).apply {
+            setSpan(
+                WTypefaceSpan(WFont.Medium.typeface),
+                0,
+                length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            setSpan(AbsoluteSizeSpan(22, true), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            // A failed transfer may still have cost a fee
+            if (transaction.status == ApiTransactionStatus.FAILED) return@apply
+            append("\n")
+            val noteStart = length
+            append(LocaleController.getString("\$qp_fact_same"))
+            setSpan(
+                ForegroundColorSpan(WColor.SecondaryText.color),
+                noteStart,
+                length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
     }
 
     override fun updateTheme() {

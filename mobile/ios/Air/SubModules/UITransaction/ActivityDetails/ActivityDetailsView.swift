@@ -7,6 +7,10 @@ import WalletCore
 import Dependencies
 import Perception
 
+private let RESERVE_KEY_ML_HASH_LABEL = "ML-DSA hash"
+private let RESERVE_KEY_SLH_HASH_LABEL = "SLH-DSA hash"
+private let RESERVE_KEY_INFO_BUTTON_OFFSET = CGSize(width: 0, height: 1.333)
+
 struct ActivityDetailsView: View {
 
     var model: ActivityDetailsViewModel
@@ -52,6 +56,8 @@ struct ActivityDetailsView: View {
                     commentSection
                     
                     encryptedCommentSection
+                    
+                    auctionBeneficiaryWarning
                     
                     actionsRow
                 }
@@ -220,9 +226,11 @@ struct ActivityDetailsView: View {
             } else {
                 peerAddress
             }
+            auctionBeneficiaryAddress
             InsetSection {
                 nftCollection
-                if activity.transaction?.nft == nil {
+                // The record of reserve keys moves no money, so it lists no amount
+                if activity.transaction?.nft == nil, !isReserveKeyRecord {
                     amountCell
                 }
                 cexPaymentAddress
@@ -233,6 +241,7 @@ struct ActivityDetailsView: View {
                 swapTransactionIds
                 perpsDepositSwapId
                 transactionId
+                reserveKeyHashes
                 swapProviderId
             } header: {
                 Text(lang("Details"))
@@ -242,13 +251,22 @@ struct ActivityDetailsView: View {
                     CexActivityDetailsFooter(swap: swap, date: model.currentDate)
                 }
             }
-            .padding(.bottom, 5 + 16)
+            .padding(.bottom, isReserveKeyRecord ? 0 : 5 + 16)
             .fixedSize(horizontal: false, vertical: true)
+            if isReserveKeyRecord {
+                QuantumProtectionArticleLink()
+                    .frame(maxWidth: .infinity)
+                    .padding(.bottom, 5 + 16)
+            }
         }
         .opacity(model.progressiveRevealEnabled && !neverUseProgressiveExpand ? detailsOpacity : model.detailsExpanded ? 1 : 0)
         .animation(.spring, value: model.detailsExpanded)
     }
     
+    private var isReserveKeyRecord: Bool {
+        activity.transaction?.reserveKeyRegistration != nil
+    }
+
     @ViewBuilder
     private func addressSection(activity: ApiActivity, address: ApiTransactionActivity.AddressKind, title: String) -> some View {
         if case .transaction(let tx) = activity,
@@ -303,6 +321,37 @@ struct ActivityDetailsView: View {
         }
     }
 
+    /// Where a Teleitem auction the wallet started pays its proceeds, when that is another address
+    private var auctionBeneficiary: String? {
+        guard activity.type == .nftAuctionStart else { return nil }
+        return activity.transaction?.extra?.auctionBeneficiary?.nilIfEmpty
+    }
+
+    @ViewBuilder
+    var auctionBeneficiaryWarning: some View {
+        if auctionBeneficiary != nil {
+            WarningView(text: lang("$auction_beneficiary_warning"))
+                .padding(.horizontal, 16)
+        }
+    }
+
+    @ViewBuilder
+    var auctionBeneficiaryAddress: some View {
+        if let auctionBeneficiary, case .transaction(let tx) = activity {
+            let chain = getChainByTokenId(tx.tokenId) ?? FALLBACK_CHAIN
+            InsetSection {
+                InsetCell {
+                    TappableAddressFull(
+                        accountContext: model.accountContext,
+                        model: AddressViewModel(chain: chain, apiAddress: auctionBeneficiary)
+                    )
+                }
+            } header: {
+                Text(lang("Proceeds Recipient"))
+            }
+        }
+    }
+
     @ViewBuilder
     var nftCollection: some View {
         if let nft = activity.transaction?.nft {
@@ -348,16 +397,23 @@ struct ActivityDetailsView: View {
            let cex = swap.cex,
            !isInternalSwap(swap) {
             let isToWallet = getSwapType(from: swap.from, to: swap.to, accountChains: model.accountContext.account.supportedChains) == .crosschainToWallet
-            let token = isToWallet ? swap.displayFromToken : swap.displayToToken
+            let chain = swapChain(for: isToWallet ? swap.from : swap.to)
             let address = isToWallet ? cex.payinAddress : cex.payoutAddress
             if !address.isEmpty {
+                let label = if isToWallet {
+                    lang("Payment Address")
+                } else if let chain {
+                    L10n.yourBlockchainAddress(blockchain: chain.title)
+                } else {
+                    lang("Your address")
+                }
                 InsetDetailCell {
-                    Text(isToWallet ? lang("Payment Address") : L10n.yourBlockchainAddress(blockchain: token.name))
+                    Text(label)
                         .foregroundStyle(Color.air.secondaryLabel)
                 } value: {
                     CopyableAddressText(
                         address: address,
-                        copyToastMessage: L10n.chainAddressCopied(chain: token.chain.title)
+                        copyToastMessage: chain.map { L10n.chainAddressCopied(chain: $0.title) } ?? lang("Address was copied!")
                     )
                 }
             }
@@ -386,9 +442,13 @@ struct ActivityDetailsView: View {
         }
     }
 
+    private func swapChain(for tokenId: String) -> ApiChain? {
+        getChainByTokenId(tokenId) ?? TokenStore.getToken(tokenIdOrAddress: tokenId)?.chain
+    }
+
     private func isInternalSwap(_ swap: ApiSwapActivity) -> Bool {
-        let fromChain = swap.displayFromToken.chain
-        let toChain = swap.displayToToken.chain
+        guard let fromChain = swapChain(for: swap.from),
+              let toChain = swapChain(for: swap.to) else { return false }
         if fromChain == toChain && fromChain.isOnchainSwapSupported { return true }
         let account = model.accountContext.account
         return account.supports(chain: fromChain)
@@ -406,7 +466,7 @@ struct ActivityDetailsView: View {
                 let amount = TokenAmount(transaction.amount, token)
                 let inToken = transaction.type == .approval
                     ? transaction.formatApprovalAmount(token: token)
-                    : amount.formatted(.defaultAdaptive, showMinus: false)
+                    : amount.formatted(.defaultAdaptive, showMinus: false, roundHalfUp: false)
                 let curr = TokenStore.baseCurrency
                 let token = TokenStore.getToken(tokenId: activity.tokenId)
                 let shouldShowEquivalent = transaction.type != .approval && token?.price != nil
@@ -574,10 +634,33 @@ struct ActivityDetailsView: View {
     }
 
     @ViewBuilder
+    var reserveKeyHashes: some View {
+        if let registration = activity.transaction?.reserveKeyRegistration {
+            reserveKeyHashCell(label: RESERVE_KEY_ML_HASH_LABEL, info: lang("$qp_ml_hash_info"), hash: registration.mlHash)
+            reserveKeyHashCell(label: RESERVE_KEY_SLH_HASH_LABEL, info: lang("$qp_slh_hash_info"), hash: registration.slhHash)
+        }
+    }
+
+    private func reserveKeyHashCell(label: String, info: String, hash: String) -> some View {
+        InsetDetailCell {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(label)
+                    .fixedSize(horizontal: false, vertical: true)
+                InfoButton(title: label, message: info, offset: RESERVE_KEY_INFO_BUTTON_OFFSET)
+                    .fixedSize()
+            }
+            .foregroundStyle(Color.air.secondaryLabel)
+        } value: {
+            SwapProviderTransactionId(id: hash, copyTitle: lang("Copy"), copiedMessage: lang("Copied"))
+                .fixedSize()
+        }
+    }
+
+    @ViewBuilder
     var perpsDepositSwapId: some View {
         if let perpsDeposit = activity.transaction?.extra?.perpsDeposit {
             InsetDetailCell {
-                Text(L10n.swapIdForProvider(provider: ApiSwapCexLabel.nearIntents.providerName))
+                Text(L10n.swapIdForProvider(provider: perpsDeposit.providerName))
                     .foregroundStyle(Color.air.secondaryLabel)
                     .fixedSize(horizontal: false, vertical: true)
             } value: {

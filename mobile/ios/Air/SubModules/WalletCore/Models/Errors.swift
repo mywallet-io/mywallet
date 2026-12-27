@@ -33,6 +33,7 @@ public enum ApiTransactionError: String, Error {
     case partialTransactionFailure = "PartialTransactionFailure"
     case incorrectDeviceTime = "IncorrectDeviceTime"
     case insufficientBalance = "InsufficientBalance"
+    case mintCardQuoteExpired = "MintCardQuoteExpired"
     case unsuccesfulTransfer = "UnsuccesfulTransfer"
     case wrongAddress = "WrongAddress"
     case wrongNetwork = "WrongNetwork"
@@ -40,6 +41,7 @@ public enum ApiTransactionError: String, Error {
     case concurrentTransaction = "ConcurrentTransaction"
     case telegramWalletContractMismatch = "TelegramWalletContractMismatch"
     case telegramWalletPublicKeyMismatch = "TelegramWalletPublicKeyMismatch"
+    case foreignReserveKeys = "ForeignReserveKeys"
 }
 
 public enum ApiHardwareError: String, Error {
@@ -60,6 +62,7 @@ public enum ApiTokenImportError: String, Error {
 
 public enum ApiSwapError: String, Error {
     case slippageError = "SlippageError"
+    case safetyCheckFailed = "SwapSafetyCheckFailed"
 }
 
 public enum ApiAnyDisplayError: RawRepresentable, Codable, Error, Sendable, Equatable, Hashable {
@@ -91,6 +94,7 @@ public enum ApiAnyDisplayError: RawRepresentable, Codable, Error, Sendable, Equa
     // ApiTransactionError
     case partialTransactionFailure
     case incorrectDeviceTime
+    case mintCardQuoteExpired
     case unsuccesfulTransfer
     case wrongAddress
     case wrongNetwork
@@ -98,6 +102,7 @@ public enum ApiAnyDisplayError: RawRepresentable, Codable, Error, Sendable, Equa
     case mfaRecoveryNotConfirmed
     case telegramWalletContractMismatch
     case telegramWalletPublicKeyMismatch
+    case foreignReserveKeys
 
     // ApiHardwareError
     case hardwareOutdated
@@ -114,6 +119,7 @@ public enum ApiAnyDisplayError: RawRepresentable, Codable, Error, Sendable, Equa
 
     // ApiSwapError
     case slippageError
+    case swapSafetyCheckFailed
 
     // EvmSmartAccountError
     case evmBundlerNotConfigured
@@ -171,6 +177,8 @@ public enum ApiAnyDisplayError: RawRepresentable, Codable, Error, Sendable, Equa
             return "PartialTransactionFailure"
         case .incorrectDeviceTime:
             return "IncorrectDeviceTime"
+        case .mintCardQuoteExpired:
+            return "MintCardQuoteExpired"
         case .unsuccesfulTransfer:
             return "UnsuccesfulTransfer"
         case .wrongAddress:
@@ -185,6 +193,8 @@ public enum ApiAnyDisplayError: RawRepresentable, Codable, Error, Sendable, Equa
             return "TelegramWalletContractMismatch"
         case .telegramWalletPublicKeyMismatch:
             return "TelegramWalletPublicKeyMismatch"
+        case .foreignReserveKeys:
+            return "ForeignReserveKeys"
         case .hardwareOutdated:
             return "HardwareOutdated"
         case .notSupportedHardwareOperation:
@@ -205,6 +215,8 @@ public enum ApiAnyDisplayError: RawRepresentable, Codable, Error, Sendable, Equa
             return "NotATokenAddress"
         case .slippageError:
             return "SlippageError"
+        case .swapSafetyCheckFailed:
+            return "SwapSafetyCheckFailed"
         case .evmBundlerNotConfigured:
             return "EvmBundlerNotConfigured"
         case .evmUserOperationFailed:
@@ -277,6 +289,8 @@ public enum ApiAnyDisplayError: RawRepresentable, Codable, Error, Sendable, Equa
             return .partialTransactionFailure
         case "IncorrectDeviceTime":
             return .incorrectDeviceTime
+        case "MintCardQuoteExpired":
+            return .mintCardQuoteExpired
         case "UnsuccesfulTransfer":
             return .unsuccesfulTransfer
         case "WrongAddress":
@@ -291,6 +305,8 @@ public enum ApiAnyDisplayError: RawRepresentable, Codable, Error, Sendable, Equa
             return .telegramWalletContractMismatch
         case "TelegramWalletPublicKeyMismatch":
             return .telegramWalletPublicKeyMismatch
+        case "ForeignReserveKeys":
+            return .foreignReserveKeys
         case "HardwareOutdated":
             return .hardwareOutdated
         case "NotSupportedHardwareOperation":
@@ -311,6 +327,8 @@ public enum ApiAnyDisplayError: RawRepresentable, Codable, Error, Sendable, Equa
             return .notATokenAddress
         case "SlippageError":
             return .slippageError
+        case "SwapSafetyCheckFailed":
+            return .swapSafetyCheckFailed
         case "EvmBundlerNotConfigured":
             return .evmBundlerNotConfigured
         case "EvmUserOperationFailed":
@@ -323,6 +341,18 @@ public enum ApiAnyDisplayError: RawRepresentable, Codable, Error, Sendable, Equa
             return .evmGaslessFeeAboveLimit
         default:
             return nil
+        }
+    }
+
+    /// The text of the error of a signing on Ledger, which names the Ledger app of the chain
+    public func toLocalized(ledgerChain chain: ApiChain) -> String {
+        switch self {
+        case .hardwareOutdated, .notSupportedHardwareOperation:
+            L10n.ledgerOutdated(chain: chain.ledgerAppName)
+        case .blindSigningNotEnabled:
+            L10n.hardwareBlindSignNotEnabled(chain: chain.ledgerAppName)
+        default:
+            toLocalized
         }
     }
 
@@ -364,8 +394,10 @@ public enum ApiAnyDisplayError: RawRepresentable, Codable, Error, Sendable, Equa
             return lang("Not all transactions were sent successfully.")
         case .incorrectDeviceTime:
             return lang("The time on your device is incorrect, sync it and try again.")
+        case .mintCardQuoteExpired:
+            return lang("MintCardQuoteExpired")
         case .unsuccesfulTransfer:
-            return lang("Transfer was unsuccessful. Try again later.")
+            return lang("$action_status_unknown_description")
         case .wrongAddress:
             return lang("WrongAddress")
         case .wrongNetwork:
@@ -378,6 +410,8 @@ public enum ApiAnyDisplayError: RawRepresentable, Codable, Error, Sendable, Equa
             return lang("Telegram Wallet contract was not found at this address.")
         case .telegramWalletPublicKeyMismatch:
             return lang("Telegram Wallet public key does not match this seed. The wallet may have rotated its key.")
+        case .foreignReserveKeys:
+            return lang("$qday_foreign_keys_error")
         case .hardwareOutdated, .notSupportedHardwareOperation:
             return L10n.ledgerOutdated(chain: "TON")
         case .blindSigningNotEnabled:
@@ -396,6 +430,8 @@ public enum ApiAnyDisplayError: RawRepresentable, Codable, Error, Sendable, Equa
             return lang("The address is not a token minter address")
         case .slippageError:
             return lang("$swap_slippage_violation")
+        case .swapSafetyCheckFailed:
+            return lang("$swap_safety_check_failed")
         case .evmBundlerNotConfigured:
             return lang("Unexpected error. Please let the support know.")
         case .evmUserOperationFailed:

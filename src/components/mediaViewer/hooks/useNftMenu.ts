@@ -5,7 +5,7 @@ import { getActions, getGlobal } from '../../../global';
 import type { ApiChain, ApiNft } from '../../../api/types';
 import type { DropdownItem } from '../../ui/Dropdown';
 
-import { MW_CARDS_COLLECTION } from '../../../config';
+import { MYWALLET_CARDS_COLLECTION } from '../../../config';
 import { formatRelativeDays } from '../../../util/dateFormat';
 import { isDotTonDomainNft, isLinkableDnsNft, isRenewableDnsNft } from '../../../util/dns';
 import { compact } from '../../../util/iteratees';
@@ -19,12 +19,16 @@ import {
   getViewNftUrl,
 } from '../../../util/url';
 
+import useForceUpdate from '../../../hooks/useForceUpdate';
 import useLang from '../../../hooks/useLang';
 import useLastCallback from '../../../hooks/useLastCallback';
+import useTimeout from '../../../hooks/useTimeout';
 
 export type NftMenuHandler = 'send' | 'tondns' | 'fragment' | 'marketplace' | 'explorer' | 'collection' | 'hide'
   | 'hideAndReport' | 'unhide' | 'not_scam' | 'burn' | 'select' | 'installCard' | 'resetCard' | 'installAccentColor'
-  | 'resetAccentColor' | 'renew' | 'linkDomain' | 'unlinkDomain' | 'shareLink';
+  | 'resetAccentColor' | 'renew' | 'linkDomain' | 'unlinkDomain' | 'shareLink' | 'returnTestCard';
+
+const MAX_TIMEOUT_DELAY = 2 ** 31 - 1;
 
 const ON_SALE_ITEM: DropdownItem<NftMenuHandler> = {
   name: 'Cannot be sent',
@@ -41,6 +45,10 @@ const SEND_ITEM: DropdownItem<NftMenuHandler> = {
   name: 'Send',
   value: 'send',
   withDelimiter: true,
+};
+const RETURN_TEST_CARD_ITEM: DropdownItem<NftMenuHandler> = {
+  name: 'Return Test Card',
+  value: 'returnTestCard',
 };
 const FRAGMENT_ITEM: DropdownItem<NftMenuHandler> = {
   name: 'Fragment',
@@ -129,6 +137,8 @@ const SHARE_LINK_ITEM: DropdownItem<NftMenuHandler> = {
 export default function useNftMenu({
   nft,
   isViewMode,
+  canManage,
+  testCardReturnExpiresAt,
   isWidget,
   dnsExpireInDays,
   linkedAddress,
@@ -141,6 +151,8 @@ export default function useNftMenu({
 }: {
   nft?: ApiNft;
   isViewMode: boolean;
+  canManage: boolean;
+  testCardReturnExpiresAt?: number;
   isWidget?: boolean;
   dnsExpireInDays?: number;
   linkedAddress?: string;
@@ -153,6 +165,7 @@ export default function useNftMenu({
 }) {
   const {
     startTransfer,
+    returnTestCard,
     selectNfts,
     openNftCollection,
     burnNfts,
@@ -170,6 +183,10 @@ export default function useNftMenu({
   } = getActions();
 
   const lang = useLang();
+  const forceUpdate = useForceUpdate();
+  const remaining = testCardReturnExpiresAt ? testCardReturnExpiresAt - Date.now() : 0;
+  const canReturnTestCard = remaining > 0;
+  useTimeout(forceUpdate, canReturnTestCard ? Math.min(remaining, MAX_TIMEOUT_DELAY) : undefined);
 
   function closeOverlays() {
     closeMediaViewer();
@@ -190,6 +207,12 @@ export default function useNftMenu({
         });
         closeOverlays();
 
+        break;
+      }
+
+      case 'returnTestCard': {
+        returnTestCard({ nft: nft! });
+        closeOverlays();
         break;
       }
 
@@ -225,7 +248,7 @@ export default function useNftMenu({
       }
 
       case 'installCard': {
-        setCardBackgroundNft({ nft: nft! });
+        setCardBackgroundNft({ nft: nft!, shouldSync: true });
         installAccentColorFromNft({ nft: nft! });
         break;
       }
@@ -336,19 +359,20 @@ export default function useNftMenu({
     } = nft;
     const isDotTon = isDotTonDomainNft(nft);
     const isRenewable = isRenewableDnsNft(nft);
-    const canLink = !isViewMode && isLinkableDnsNft(nft) && !isOnSale;
-    const isCard = nft.collectionAddress === MW_CARDS_COLLECTION;
+    const canLink = canManage && isLinkableDnsNft(nft) && !isOnSale;
+    const isCard = nft.collectionAddress === MYWALLET_CARDS_COLLECTION;
     const canHide = (!isScam && !isNftBlacklisted) || isNftWhitelisted;
 
     return compact([
-      ...(isCard ? [!isNftInstalled ? INSTALL_CARD : RESET_CARD] : []),
+      ...(isCard && !isViewMode ? [!isNftInstalled ? INSTALL_CARD : RESET_CARD] : []),
       ...(isCard ? [!isNftAccentColorInstalled ? INSTALL_ACCENT_COLOR : RESET_ACCENT_COLOR] : []),
       isOnFragment && FRAGMENT_ITEM,
-      !isViewMode && (isOnSale ? ON_SALE_ITEM : SEND_ITEM),
+      canManage && (isOnSale ? ON_SALE_ITEM : SEND_ITEM),
+      canReturnTestCard && RETURN_TEST_CARD_ITEM,
       canLink && (linkedAddress ? CHANGE_LINKED_ADDRESS : LINK_TO_ADDRESS),
       canLink && Boolean(linkedAddress) && UNLINK_ADDRESS,
-      isDotTon && !isViewMode && TON_DOMAIN_ITEM,
-      !isViewMode && isRenewable && !isOnSale && dnsExpireInDays !== undefined && {
+      isDotTon && canManage && TON_DOMAIN_ITEM,
+      canManage && isRenewable && !isOnSale && dnsExpireInDays !== undefined && {
         ...RENEW_ITEM,
         description: dnsExpireInDays < 0
           ? 'Expired'
@@ -362,13 +386,13 @@ export default function useNftMenu({
       canHide && HIDE_AND_REPORT_ITEM,
       isScam && !isNftWhitelisted && NOT_SCAM,
       !isScam && isNftBlacklisted && UNHIDE,
-      ...(!isOnSale && !isViewMode ? [
+      ...(!isOnSale && canManage ? [
         BURN_ITEM,
         !isWidget && SELECT_ITEM,
       ] : []),
     ]);
   }, [
-    nft, isViewMode, isWidget, dnsExpireInDays, lang, linkedAddress, isNftBlacklisted,
+    nft, isViewMode, canManage, canReturnTestCard, isWidget, dnsExpireInDays, lang, linkedAddress, isNftBlacklisted,
     isNftWhitelisted, isNftInstalled, isNftAccentColorInstalled, selectedExplorerId,
   ]);
 

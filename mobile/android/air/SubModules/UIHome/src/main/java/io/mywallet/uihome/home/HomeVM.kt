@@ -236,7 +236,13 @@ class HomeVM(private val mode: MScreenMode, delegate: Delegate) : WalletCore.Eve
 
     override fun onWalletEvent(walletEvent: WalletEvent) {
         when (walletEvent) {
-            WalletEvent.BalanceChanged, WalletEvent.TokensChanged -> {
+            WalletEvent.BalanceChanged -> {
+                dataUpdated()
+                // The quantum readiness invitation appears and goes with the TON balance
+                loadedAccountId?.let(::loadInfoBanners)
+            }
+
+            WalletEvent.TokensChanged -> {
                 dataUpdated()
             }
 
@@ -300,6 +306,7 @@ class HomeVM(private val mode: MScreenMode, delegate: Delegate) : WalletCore.Eve
                 dataUpdated()
             }
 
+            WalletEvent.ReceivedNewNFT,
             WalletEvent.HomeNftCollectionsUpdated -> {
                 if (!mode.isScreenActive) return
                 delegate.get()?.reloadTabs()
@@ -323,6 +330,11 @@ class HomeVM(private val mode: MScreenMode, delegate: Delegate) : WalletCore.Eve
             }
 
             WalletEvent.ToolbarSettingsChanged, WalletEvent.ConfigReceived -> {
+                if (walletEvent ==
+                    WalletEvent.ConfigReceived
+                ) {
+                    loadedAccountId?.let(::loadInfoBanners)
+                }
                 delegate.get()?.cardActionsChanged()
             }
 
@@ -356,6 +368,10 @@ class HomeVM(private val mode: MScreenMode, delegate: Delegate) : WalletCore.Eve
                     loadInfoBanners(walletEvent.accountId)
                     cardActionsChanged()
                 }
+            }
+
+            is WalletEvent.WalletVersionsChanged -> {
+                if (walletEvent.accountId == loadedAccountId) loadInfoBanners(walletEvent.accountId)
             }
 
             WalletEvent.AccountsReordered -> {

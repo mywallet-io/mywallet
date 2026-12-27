@@ -1,11 +1,14 @@
 import React from '../../lib/teact/teact';
 import TeactDOM from '../../lib/teact/teact-dom';
+import { getGlobal, setGlobal } from '../../global';
 
+import type { ApiSwapRouteOperation } from '../../api/types';
 import type { GlobalState, UserSwapToken } from '../../global/types';
 import { SwapInputSource, SwapState, SwapType } from '../../global/types';
 
 import { ETH, ETH_USDT_MAINNET, TRC20_USDT_MAINNET } from '../../config';
 
+import AccountSwitcherPill from '../common/AccountSwitcherPill';
 import TokenSelector from '../common/TokenSelector';
 import SwapModal from './SwapModal';
 
@@ -34,7 +37,7 @@ jest.mock('../ui/Transition', () => ({
   ),
 }));
 jest.mock('../common/TokenSelector', () => ({ __esModule: true, default: jest.fn(() => undefined) }));
-jest.mock('../common/AccountSwitcherPill', () => ({ __esModule: true, default: () => undefined }));
+jest.mock('../common/AccountSwitcherPill', () => ({ __esModule: true, default: jest.fn(() => undefined) }));
 jest.mock('../common/AccountSwitcherSlide', () => ({ __esModule: true, default: () => undefined }));
 jest.mock('../common/TransactionBanner', () => ({ __esModule: true, default: () => undefined }));
 jest.mock('../ui/ModalHeader', () => ({ __esModule: true, default: () => undefined }));
@@ -99,6 +102,161 @@ describe('SwapModal picking the token to receive on the Sell screen', () => {
         swapType={SwapType.OnChain}
         swapRoute="dex"
         accountId="0-mainnet"
+        tradeCardCurrencies={['EUR']}
+      />,
+      root,
+    );
+    await jest.advanceTimersByTimeAsync(100);
+  }
+});
+
+describe('SwapModal showing how a swap route goes', () => {
+  let root: HTMLDivElement;
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.clearAllMocks();
+    Object.keys(mockActions).forEach((name) => delete mockActions[name]);
+    root = document.createElement('div');
+    document.body.appendChild(root);
+  });
+
+  afterEach(async () => {
+    TeactDOM.render(undefined, root);
+    await jest.runAllTimersAsync();
+    root.remove();
+    jest.useRealTimers();
+  });
+
+  it('lists each hop with where it swaps and what it swapped, and the status of the hop it stands at', async () => {
+    await renderRoute(buildRoute());
+
+    const steps = [...root.querySelectorAll('li')].map(({ textContent }) => textContent);
+    expect(steps).toEqual([
+      expect.stringMatching(/^DUST → GRAM\s*DeDust · 3 DUST → 1\.3 GRAM/),
+      expect.stringMatching(/^GRAM → SOL\s*NEAR Intents · 1\.3 GRAM\$swap_route_hop_in_progress$/),
+      'SOL → PUMP',
+    ]);
+    expect(getButtons()).toEqual(['Close']);
+  });
+
+  it('continues a route that waits for the user, as its banner does', async () => {
+    await renderRoute(buildRoute({ state: 'needsAuthorization' }));
+
+    clickButton('Continue');
+
+    expect(mockActions.startSwapRouteFinish).toHaveBeenCalledWith({ operationId: 'route', accountId: '0-mainnet' });
+  });
+
+  it('starts a stopped route over from the form, as its banner does', async () => {
+    const global = getGlobal();
+    setGlobal({
+      ...global,
+      swapTokenInfo: { ...global.swapTokenInfo, byTokenId: { 'ton:dust': {}, 'solana:pump': {} } },
+    } as unknown as GlobalState);
+    await renderRoute(buildRoute({ state: 'needsAttention', error: { code: 'hop_not_sent', message: '' } }));
+
+    clickButton('Retry');
+    setGlobal(global);
+
+    expect(mockActions.dismissOperation).toHaveBeenCalledWith({ id: 'route' });
+    expect(mockActions.startSwap).toHaveBeenCalledWith({
+      tokenInId: 'ton:dust', tokenOutId: 'solana:pump', amountIn: '3',
+    });
+  });
+
+  function buildRoute(fields: Partial<ApiSwapRouteOperation> = {}): ApiSwapRouteOperation {
+    const token = (tokenId: string, symbol: string) => ({ tokenId, symbol });
+    return {
+      id: 'route', kind: 'swapRoute', accountId: '0-mainnet', state: 'running', createdAt: 0, updatedAt: 0,
+      steps: [{ id: 'hop1', state: 'done' }, { id: 'hop2', state: 'running' }, { id: 'hop3', state: 'pending' }],
+      route: {
+        from: token('ton:dust', 'DUST'), to: token('solana:pump', 'PUMP'),
+        fromAmount: '3', toAmount: '373', toMinAmount: '288',
+      },
+      hops: [
+        {
+          from: token('ton:dust', 'DUST'), to: token('ton:native', 'GRAM'),
+          route: 'dex', label: 'dedust-router-v2', fromAmount: '3', toAmount: '1.3',
+        },
+        {
+          from: token('ton:native', 'GRAM'), to: token('solana:native', 'SOL'),
+          route: 'cex', label: 'near-intents', fromAmount: '1.3',
+        },
+        { from: token('solana:native', 'SOL'), to: token('solana:pump', 'PUMP') },
+      ],
+      ...fields,
+    };
+  }
+
+  async function renderRoute(routeOperation: ApiSwapRouteOperation) {
+    TeactDOM.render(
+      <SwapModal
+        currentSwap={{ state: SwapState.RouteProgress, slippage: 5, routeOperationId: routeOperation.id }}
+        swapType={SwapType.CrosschainInsideWallet}
+        swapRoute="dex"
+        routeOperation={routeOperation}
+        accountId="0-mainnet"
+        tradeCardCurrencies={['EUR']}
+      />,
+      root,
+    );
+    await jest.advanceTimersByTimeAsync(100);
+  }
+
+  function getButtons() {
+    return [...root.querySelectorAll('button')].map(({ textContent }) => textContent);
+  }
+
+  function clickButton(label: string) {
+    [...root.querySelectorAll('button')].find(({ textContent }) => textContent === label)!.click();
+  }
+});
+
+describe('SwapModal opened by the mint to top up its token', () => {
+  let root: HTMLDivElement;
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.clearAllMocks();
+    root = document.createElement('div');
+    document.body.appendChild(root);
+  });
+
+  afterEach(async () => {
+    TeactDOM.render(undefined, root);
+    await jest.runAllTimersAsync();
+    root.remove();
+    jest.useRealTimers();
+  });
+
+  it('offers no other account, as the mint waits for the tokens on its own', async () => {
+    await renderForm({ mintCardType: 'gold', mintCardTokenId: ETH_USDT_MAINNET.tokenId });
+
+    expect(AccountSwitcherPill).not.toHaveBeenCalled();
+  });
+
+  it('offers another account to a plain swap', async () => {
+    await renderForm({});
+
+    expect(AccountSwitcherPill).toHaveBeenCalled();
+  });
+
+  async function renderForm(swap: Partial<GlobalState['currentSwap']>) {
+    TeactDOM.render(
+      <SwapModal
+        currentSwap={{
+          state: SwapState.Initial,
+          slippage: 5,
+          tokenInId: ETH.tokenId,
+          tokenOutId: ETH_USDT_MAINNET.tokenId,
+          inputSource: SwapInputSource.In,
+          ...swap,
+        }}
+        swapType={SwapType.OnChain}
+        swapRoute="dex"
+        accountId="0-mainnet"
+        hasMultipleAccounts
         tradeCardCurrencies={['EUR']}
       />,
       root,

@@ -20,6 +20,7 @@ import type {
   AuctionBidAction,
   CallContractAction,
   ContractDeployAction,
+  CreatePqKeysAction,
   DexDepositLiquidityAction,
   DexId,
   DexWithdrawLiquidityAction,
@@ -48,8 +49,8 @@ import {
   DNS_IMAGE_GEN_URL,
   ETHENA_STAKING_VAULT,
   LIQUID_POOL,
-  MW_CARDS_COLLECTION,
   MYCOIN_STAKING_POOL,
+  MYWALLET_CARDS_COLLECTION,
   NFT_FRAGMENT_GIFT_IMAGE_TO_URL_REGEX,
   STON_PTON_ADDRESS,
   TON_TSUSDE,
@@ -67,7 +68,7 @@ import { logDebugError } from '../../../../util/logs';
 import safeExec from '../../../../util/safeExec';
 import { buildTokenId } from '../../../../util/tokenId';
 import {
-  buildMwCardsNftMetadata,
+  buildMyWalletCardsNftMetadata,
   getIsFragmentGift,
   getIsNftUnverified,
   getIsOnFragment,
@@ -85,6 +86,7 @@ import { getTokenById } from '../../../common/tokens';
 import {
   EXCESS_OP_CODES,
   JettonStakingOpCode,
+  NETWORK_CONFIG,
   OpCode,
   TeleitemOpCode,
 } from '../constants';
@@ -243,6 +245,10 @@ function parseAction(action: AnyAction, options: ParseOptions): ParsedAction {
       result = parseCallContract(action, options);
       break;
     }
+    case 'create_pq_keys': {
+      result = parseCreatePqKeys(action, options);
+      break;
+    }
     case 'contract_deploy': {
       result = parseContractDeploy(action, options);
       break;
@@ -353,6 +359,44 @@ function parseTonTransfer(action: TonTransferAction, options: ParseOptions): Par
     action,
     activities: [activity],
   };
+}
+
+function parseCreatePqKeys(action: CreatePqKeysAction, options: ParseOptions): ParsedAction {
+  const {
+    wallet, value, network_global_id: networkGlobalId, ml_dsa_44_hash: mlHash, slh_dsa_sha2_192s_hash: slhHash, version,
+  } = action.details;
+  // The schema lets a record come without its wallet, and an address of nobody would end the whole page
+  if (!wallet) return { action, activities: [] };
+  if (!options.addressBook[wallet]) {
+    // A record of another wallet can come in the trace of a transaction opened by its hash
+    const userFriendly = toBase64Address(wallet, false, options.network);
+    options = {
+      ...options,
+      addressBook: { ...options.addressBook, [wallet]: { user_friendly: userFriendly, domain: '' } },
+    };
+  }
+
+  const common = parseCommonFields(action, options, wallet, wallet);
+  const hasAmount = /^\d+$/.test(value);
+  const callActivity: ApiTransactionActivity = {
+    ...common,
+    type: 'callContract',
+    tokenId: TONCOIN.tokenId,
+    // The wallet initiated this call. Its attached amount returns to the same address.
+    isIncoming: false,
+    amount: hasAmount ? -BigInt(value) : 0n,
+  };
+  // The indexer hides the underlying call, so a record that fails the checks stays in history as a plain call
+  if (version !== 2 || networkGlobalId !== NETWORK_CONFIG[options.network].chainId || !hasAmount
+    || !/^[a-f\d]{128}$/i.test(mlHash) || !/^[a-f\d]{128}$/i.test(slhHash)) {
+    return { action, activities: [callActivity] };
+  }
+
+  const activity: ApiTransactionActivity = {
+    ...callActivity,
+    reserveKeyRegistration: { networkGlobalId, wallet: common.fromAddress, mlHash, slhHash },
+  };
+  return { action, activities: [activity] };
 }
 
 function parseCallContract(action: CallContractAction, options: ParseOptions): ParsedAction {
@@ -579,7 +623,6 @@ function parseNftTransfer(action: NftTransferAction, options: ParseOptions): Par
     price,
     response_destination: responseDestination,
     marketplace,
-    payout_amount: payoutAmount,
   } = action.details;
 
   const { nft, isMetadataMissing } = parseToncenterNft(
@@ -590,7 +633,10 @@ function parseNftTransfer(action: NftTransferAction, options: ParseOptions): Par
     { rawCollectionAddress: rawCollectionAddress ?? undefined, index: index ?? undefined },
   );
 
-  let shouldHide = !nft && rawCollectionAddress ? isHiddenCollection(rawCollectionAddress, metadata) : undefined;
+  const isCollectionHidden = !nft && rawCollectionAddress
+    ? isHiddenCollection(rawCollectionAddress, metadata)
+    : undefined;
+  let shouldHide = isCollectionHidden;
 
   // Hide duplicate NFT transfer actions that appear when listing NFT on Getgems marketplace
   // These are actions where old_owner and new_owner are not the wallet address,
@@ -617,25 +663,62 @@ function parseNftTransfer(action: NftTransferAction, options: ParseOptions): Par
     }),
   };
 
+  let toncoinChange: bigint | undefined;
+
   if (activity.toAddress === BURN_ADDRESS) {
     activity.type = 'burn';
   } else if ((isPurchase || action.type === 'nft_purchase') && price) {
     const isBuying = addressBook[newOwner]?.user_friendly === walletAddress;
-    activity.type = 'nftTrade';
-    activity.isIncoming = !isBuying;
-    activity.amount = isBuying ? -BigInt(price) : BigInt(payoutAmount || price);
-    activity.extra = {
-      marketplace: marketplace ?? undefined,
-    };
-  }
+    const isSelling = !!oldOwner && addressBook[oldOwner]?.user_friendly === walletAddress;
+    const proceeds = isBuying ? 0n : getNftSaleProceeds(options, action.details);
 
-  const toncoinChange = action.details.is_purchase ? -BigInt(action.details.price!) : undefined;
+    // A seller paid nothing, as one whose auction pays a third party, has sold its NFT all the same. The trade takes
+    // the NFT out of the wallet even while it is listed, which a plain transfer does not.
+    if (isBuying || isSelling || proceeds) {
+      activity.type = 'nftTrade';
+      activity.isIncoming = !isBuying;
+      activity.amount = isBuying ? -BigInt(price) : proceeds;
+      activity.extra = {
+        marketplace: marketplace ?? undefined,
+      };
+      // The trade is the wallet's own, whoever else the transfer names, so only a hidden collection hides it
+      activity.shouldHide = isCollectionHidden;
+      toncoinChange = activity.amount;
+    }
+  }
 
   return {
     action,
     activities: [activity],
     toncoinChange,
   };
+}
+
+/**
+ * The coins a sale paid the wallet. A sale pays its price to the payout address of the listing, and that is not always
+ * the old owner: a Teleitem auction started with another beneficiary pays the proceeds there, which is how scammers
+ * take the NFTs of the wallets they talk into it. Toncenter does not name the payout address of every sale, and then
+ * the payout goes to the wallet, which is either side of the trade. What a sale contract at the payout address, as
+ * Fragment's, forwards to the seller is a transfer of its own, which the history shows beside the sale.
+ */
+function getNftSaleProceeds({ addressBook, walletAddress }: ParseOptions, details: NftTransferAction['details']) {
+  const {
+    price, payout_amount: payoutAmount, payout_address: payoutAddress,
+    royalty_amount: royaltyAmount, royalty_address: royaltyAddress,
+  } = details;
+
+  if (!payoutAddress) return BigInt(payoutAmount || price || 0);
+
+  const isPayee = addressBook[payoutAddress]?.user_friendly === walletAddress;
+  // Without the payout amount the payee is taken to get the whole price, which already holds the royalty
+  if (isPayee && !payoutAmount) return BigInt(price || 0);
+
+  let proceeds = isPayee && payoutAmount ? BigInt(payoutAmount) : 0n;
+  if (royaltyAmount && royaltyAddress && addressBook[royaltyAddress]?.user_friendly === walletAddress) {
+    proceeds += BigInt(royaltyAmount);
+  }
+
+  return proceeds;
 }
 
 function parseNftMint(action: NftMintAction, options: ParseOptions): ParsedAction {
@@ -874,11 +957,20 @@ function parseNftPutOnAuction(action: NftPutOnAuctionAction, options: ParseOptio
     },
   );
 
+  // Toncenter names the beneficiary of a Teleitem auction its marketplace fee address
+  const beneficiary = action.type === 'teleitem_start_auction' ? details.marketplace_fee_address : undefined;
+  const beneficiaryAddress = beneficiary
+    && (options.addressBook[beneficiary]?.user_friendly ?? toBase64Address(beneficiary, false, network));
+  const auctionBeneficiary = beneficiaryAddress && beneficiaryAddress !== options.walletAddress
+    ? beneficiaryAddress
+    : undefined;
+
   const activity: ApiTransactionActivity = {
     ...parseCommonFields(action, options, details.owner, details.auction_address),
     tokenId: TONCOIN.tokenId,
     type: 'nftAuctionStart',
     nft,
+    ...(auctionBeneficiary && { extra: { auctionBeneficiary } }),
   };
 
   return {
@@ -1097,10 +1189,10 @@ export function parseToncenterNft(
   try {
     const nftMetadata = extractMetadata<NftItemMetadata>(rawNftAddress, metadataMap, 'nft_items');
     const collectionAddress = rawCollectionAddress ? toBase64Address(rawCollectionAddress, true, network) : undefined;
-    const isMwCard = collectionAddress === MW_CARDS_COLLECTION;
+    const isMyWalletCard = collectionAddress === MYWALLET_CARDS_COLLECTION;
 
     // A card without metadata has no design, yet a newly received card gets installed as the wallet card
-    if (!nftMetadata && (!isMetadataOptional || isMwCard)) {
+    if (!nftMetadata && (!isMetadataOptional || isMyWalletCard)) {
       return { isMetadataMissing: true };
     }
 
@@ -1189,7 +1281,7 @@ export function parseToncenterNft(
       : undefined;
     // Our own collection served from our own CDN, so its metadata URL is as trusted as an indexer
     // preview. Toncenter also fails to proxy these images, answering 404 for its cached source
-    const mwCardImage = isMwCard ? image : undefined;
+    const mywalletCardImage = isMyWalletCard ? image : undefined;
     // The whitelisted collections have known authors, so the hosts of their metadata URLs are trusted.
     // Only a fallback: the indexer preview, when it exists, keeps the moderation applied
     const trustedRawImage = image && collectionAddress && checkIsTrustedCollection(collectionAddress)
@@ -1202,8 +1294,8 @@ export function parseToncenterNft(
       index: nftIndex,
       name: name!,
       address: nftAddress,
-      thumbnail: mwCardImage ?? extra?._image_medium ?? trustedRawImage,
-      image: mwCardImage ?? extra?._image_big ?? extra?._image_medium ?? trustedRawImage,
+      thumbnail: mywalletCardImage ?? extra?._image_medium ?? trustedRawImage,
+      image: mywalletCardImage ?? extra?._image_big ?? extra?._image_medium ?? trustedRawImage,
       description,
       ownerAddress,
       isOnSale: isOnSale ?? false,
@@ -1221,7 +1313,7 @@ export function parseToncenterNft(
         }),
         // `id` must be set to `index + 1`. Unlike TonApi where this field is preformatted,
         // we need to manually adjust it here due to data source differences.
-        ...(isMwCard && buildMwCardsNftMetadata({ id: nftIndex + 1, image, attributes })),
+        ...(isMyWalletCard && buildMyWalletCardsNftMetadata({ id: nftIndex + 1, image, attributes })),
       },
       ...(resolvedCollectionAddress && {
         collectionAddress: resolvedCollectionAddress,

@@ -1,9 +1,9 @@
 import React from '../../../../lib/teact/teact';
 import TeactDOM from '../../../../lib/teact/teact-dom';
 
-import type { ApiCurrencyRates, ApiTokenWithPrice } from '../../../../api/types';
+import type { ApiCurrencyRates, ApiTokenWithPrice, ApiTransactionActivity } from '../../../../api/types';
 
-import { LITECOIN, TRC20_USDT_MAINNET } from '../../../../config';
+import { LITECOIN, TONCOIN, TRC20_USDT_MAINNET } from '../../../../config';
 import { pause } from '../../../../util/schedulers';
 import { makeMockTransactionActivity } from '../../../../../tests/mocks';
 
@@ -106,7 +106,7 @@ describe('Transaction approval display', () => {
         status: status === 'refunded' ? 'failed' : 'completed',
         extra: {
           perpsDeposit: {
-            backendSwapId: '4242', swapId: 'a16d2003', depositAddress: 'TDepositAddress', status,
+            backendSwapId: '4242', source: 'nearIntents', swapId: 'a16d2003', depositAddress: 'TDepositAddress', status,
           },
         },
       });
@@ -132,7 +132,8 @@ describe('Transaction approval display', () => {
 
     /** The status marks sit inside the activity's icon: a clock in a block of its own, or the error glyph */
     function getStatusMarks() {
-      const icon = root.querySelector('.icon-can-in')!;
+      // Money into Futures goes up, with the glyph drawn for money coming out of them
+      const icon = root.querySelector('.icon-perps-withdrawal')!;
 
       return { clock: icon.querySelector('div'), error: icon.querySelector('.icon-close-filled') };
     }
@@ -159,6 +160,100 @@ describe('Transaction approval display', () => {
       expect(getStatusMarks().clock).toBeNull();
       expect(getStatusMarks().error).not.toBeNull();
     });
+  });
+
+  describe('of the reserve keys record', () => {
+    const toncoinToken: ApiTokenWithPrice = { ...TONCOIN, priceUsd: 1, percentChange24h: 0 };
+
+    async function renderRecord(status: ApiTransactionActivity['status'], isFuture = false) {
+      const transaction = makeMockTransactionActivity({
+        id: 'record-tx',
+        amount: 0n,
+        isIncoming: false,
+        tokenId: toncoinToken.tokenId,
+        status,
+        reserveKeyRegistration: {
+          networkGlobalId: -239,
+          wallet: 'UQwallet',
+          mlHash: 'ml',
+          slhHash: 'slh',
+        },
+      });
+
+      TeactDOM.render(
+        <Transaction
+          tokensByTokenId={{ [toncoinToken.tokenId]: toncoinToken }}
+          transaction={transaction}
+          annualYield={undefined}
+          yieldType={undefined}
+          appTheme="light"
+          isFuture={isFuture}
+          savedAddresses={undefined}
+          accounts={undefined}
+          currentAccountId="0-mainnet"
+          baseCurrency="USD"
+          currencyRates={CURRENCY_RATES}
+        />,
+        root,
+      );
+      await pause(20);
+    }
+
+    it.each<ApiTransactionActivity['status']>(['confirmed', 'completed'])(
+      'says the record is added once it is %s',
+      async (status) => {
+        await renderRecord(status);
+
+        expect(root.textContent).toContain('Added');
+        expect(root.textContent).not.toContain('Waiting for TON');
+      },
+    );
+
+    it('says it waits for TON while the record is pending', async () => {
+      await renderRecord('pending');
+
+      expect(root.textContent).toContain('Waiting for TON');
+      expect(root.textContent).not.toContain('Added');
+    });
+
+    it('claims no outcome in the preview of a record not sent yet', async () => {
+      await renderRecord('completed', true);
+
+      expect(root.textContent).toContain('Quantum Readiness');
+      expect(root.textContent).not.toContain('Added');
+    });
+  });
+
+  it('shows the withdrawal action icon for a Futures withdrawal', async () => {
+    const transaction = makeMockTransactionActivity({
+      id: 'withdrawal-tx',
+      type: 'perps_withdraw',
+      amount: 1_000_000n,
+      isIncoming: true,
+      tokenId: TOKEN.tokenId,
+    });
+
+    TeactDOM.render(
+      <Transaction
+        tokensByTokenId={{ [TOKEN.tokenId]: TOKEN }}
+        transaction={transaction}
+        annualYield={undefined}
+        yieldType={undefined}
+        appTheme="light"
+        isFuturesEnabled
+        savedAddresses={undefined}
+        accounts={undefined}
+        currentAccountId="tron-mainnet-0"
+        baseCurrency="USD"
+        currencyRates={CURRENCY_RATES}
+      />,
+      root,
+    );
+    await pause(20);
+
+    // Money out of Futures comes down, with the glyph drawn for money going into them
+    expect(root.querySelector('.icon-perps-deposit')).not.toBeNull();
+    expect(root.querySelector('.icon-can-out')).toBeNull();
   });
 
   it('keeps UTXO confirmation progress out of the transaction row', async () => {

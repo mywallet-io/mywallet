@@ -2,16 +2,23 @@ import '../../util/bigintPatch';
 
 export { destroy } from './init';
 export * from './activities';
+export * from './activityUpdates';
 export * from './analytics';
 export * from './auth';
 export * from './wallet';
 export * from './transfer';
+export * from './reserveKeys';
 export * from './nfts';
 export * from './domains';
 export {
+  changeWalletCard,
+  getWalletCardEffects,
   initPolling,
   pollAccountConfig,
+  pollAccountConfigAtMintStart,
+  recordWalletCardHomeVisit,
   setIsTransportEnabled,
+  tryUpdateConfig,
 } from './polling';
 export * from './accounts';
 export * from './tokens';

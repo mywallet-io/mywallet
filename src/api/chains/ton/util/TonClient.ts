@@ -10,6 +10,13 @@ import type { GetAddressInfoResponse } from '../types';
 
 import { fetchWithRetry } from '../../../../util/fetch';
 import { ApiServerError } from '../../../errors';
+import { classifyBroadcastFailure, parseTonExitCode } from './broadcastOutcome';
+
+export class TonGetMethodError extends Error {
+  constructor(readonly exitCode: number) {
+    super(`Unable to execute get method. Got exit_code: ${exitCode}`);
+  }
+}
 
 export type TonClientParameters = {
   endpoint: string;
@@ -62,7 +69,11 @@ export class TonClient {
 
   async sendFile(src: Buffer | string): Promise<void> {
     const boc = typeof src === 'object' ? src.toString('base64') : src;
-    await this.callRpc('sendBocReturnHashNoError', { boc });
+    try {
+      await this.callRpc('sendBocReturnHashNoError', { boc });
+    } catch (err) {
+      throw classifyBroadcastFailure(err, err instanceof ApiServerError && err.attempts === 1);
+    }
   }
 
   async sendRequest(apiUrl: string, request: any) {
@@ -77,6 +88,7 @@ export class TonClient {
     }
     const body = JSON.stringify(request);
 
+    let attempts = 0;
     const response = await fetchWithRetry(apiUrl, {
       method: 'POST',
       body,
@@ -84,11 +96,14 @@ export class TonClient {
     }, {
       shouldSkipRetryFn: (message, statusCode) => isNotTemporaryError(method, message, statusCode),
       demand: this.demand,
+      onAttempt: (attempt) => {
+        attempts = attempt;
+      },
     });
 
     const data = await response.json();
     if (data.error) {
-      throw new ApiServerError(getJsonRpcErrorMessage(data.error));
+      throw new ApiServerError(getJsonRpcErrorMessage(data.error), undefined, undefined, attempts);
     }
 
     return data.result;
@@ -97,8 +112,11 @@ export class TonClient {
   /** Runs a get method, throwing on a non-zero exit code. */
   async runMethod(address: Address, name: string, stack: TupleItem[] = []) {
     const result = await this.runGetMethod(address, name, stack);
+    if (!Number.isInteger(result?.exit_code)) {
+      throw new ApiServerError('Invalid TON get method exit code');
+    }
     if (result.exit_code !== 0) {
-      throw new Error(`Unable to execute get method. Got exit_code: ${result.exit_code}`);
+      throw new TonGetMethodError(result.exit_code);
     }
 
     return { gas_used: result.gas_used, stack: parseStack(result.stack) };
@@ -345,5 +363,8 @@ function getJsonRpcErrorMessage(error: unknown) {
 }
 
 function isNotTemporaryError(method: string, message?: string, statusCode?: number) {
-  return Boolean(statusCode === 422 || message?.match(/(exit code|exitcode=|duplicate message|too old seqno)/i));
+  if (statusCode === 422) return true;
+
+  return message !== undefined
+    && (parseTonExitCode(message) !== undefined || /duplicate message|too old seqno/i.test(message));
 }

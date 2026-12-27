@@ -46,6 +46,10 @@ public extension ApiActivity {
             let title = perps.title
             return [title, title, title]
         }
+        if transaction?.reserveKeyRegistration != nil {
+            let title = lang("Quantum Readiness")
+            return [title, title, title]
+        }
         let isPerpsTransfer = type == .perpsDeposit || type == .perpsWithdraw
         let displayType = isPerpsTransfer && ConfigStore.shared.config?.isFuturesEnabled != true ? nil : type
         let base: ApiTransactionTypeTitles = switch displayType {
@@ -73,8 +77,9 @@ public extension ApiActivity {
         case .perpsDeposit: ["Futures Deposit", "Futures Deposit", "$futures_deposit_action"]
         case .perpsWithdraw: ["Futures Withdrawal", "Futures Withdrawal", "$futures_withdraw_action"]
         
-        case .nftTrade: ["NFT Bought", "Buying NFT", "Buy NFT"]
-        case .nftPurchase: ["NFT Bought", "Buying NFT", "Buy NFT"]
+        // A trade moves the coins the way `isIncoming` tells, and the NFT the other way
+        case .nftTrade where transaction?.isIncoming == true: ["Sold NFT", "Selling NFT", "$sell_nft_action"]
+        case .nftTrade, .nftPurchase: ["Bought NFT", "Buying NFT", "$buy_nft_action"]
         case .nftReceived: ["Received NFT", "Receiving", "$receive_action"]
         case .nftTransferred: ["Sent NFT", "Sending", "$send_action"]
         case .swap:  ["Swapped", "$swap_activity_title", "$swap_activity_title"]
@@ -212,6 +217,7 @@ public extension ApiActivity {
 public extension ApiActivity {
     var avatarContent: AvatarContent {
         if let content = WalletCoreAddons.hooks.first({ $0.avatarContent(for: self) }) { return content }
+        if transaction?.reserveKeyRegistration != nil { return .image("ActionQuantumProtection") }
         let icon: String = switch self.type {
         case .stake, .unstake, .unstakeRequest:
             "ActionStake"
@@ -239,10 +245,14 @@ public extension ApiActivity {
             "ActionNftBought"
         case .dnsChangeAddress, .dnsChangeSite, .dnsChangeSubdomains, .dnsChangeStorage, .dnsDelete, .dnsRenew:
             "ActionSiteTon"
-        case .liquidityDeposit, .perpsDeposit:
+        case .liquidityDeposit:
             "ActionProvidedLiquidity"
-        case .liquidityWithdraw, .perpsWithdraw:
+        case .liquidityWithdraw:
             "ActionWithdrawnLiquidity"
+        case .perpsDeposit:
+            PerpsActivityGlyph.deposit.rawValue
+        case .perpsWithdraw:
+            PerpsActivityGlyph.withdrawal.rawValue
         case .swap:
             "ActionSwap"
         case nil:
@@ -260,6 +270,9 @@ public extension ApiActivity {
     var iconColors: [UIColor] {
         if let perps, perps.isError {
             return red
+        }
+        if let transaction, transaction.reserveKeyRegistration != nil, transaction.status != .failed {
+            return indigo
         }
         let colors: [UIColor] = switch self.type {
         case .stake:
@@ -294,6 +307,7 @@ public extension ApiActivity {
             gray
         case .liquidityDeposit, .perpsDeposit:
             blue
+        // A withdrawal from Futures reaches the wallet, as a received transfer
         case .liquidityWithdraw, .perpsWithdraw:
             green
         case .swap:
@@ -398,7 +412,8 @@ public extension ApiActivity {
                 return .approval
             }
             let isPlainTransfer = type == nil && tx.nft == nil
-            if !isPlainTransfer && tx.amount == 0 {
+            // The record travels in a transfer of the wallet to itself, which moves no money
+            if (!isPlainTransfer && tx.amount == 0) || tx.reserveKeyRegistration != nil {
                 return .hide
             } else if type == .stake || type == .unstake {
                 return .noSign
@@ -423,6 +438,7 @@ public extension ApiActivity {
         }
 
         let shouldHide = isOurStakingTransaction
+            || transaction.reserveKeyRegistration != nil
             || type == .burn
             || (!transaction.isIncoming && transaction.nft != nil && transaction.toAddress == transaction.nft?.address)
             || (transaction.isIncoming && type == .excess && transaction.fromAddress == BURN_ADDRESS)
@@ -456,6 +472,15 @@ public extension ApiActivity {
 }
 
 public extension ApiTransactionActivity {
+    var isMintCardRefund: Bool {
+        isIncoming && type != .nftTrade && fromAddress == MINT_CARD_ADDRESS
+            && comment == MINT_CARD_REFUND_COMMENT && getChainByTokenId(tokenId) == .ton
+    }
+
+    var activityAmountPreset: AdaptivePreset<ApiToken>? {
+        isMintCardRefund ? nil : .defaultAdaptive
+    }
+
     func formatApprovalAmount(token: ApiToken) -> String {
         if isApprovalUnlimited == true {
             return "∞ \(token.symbol)"

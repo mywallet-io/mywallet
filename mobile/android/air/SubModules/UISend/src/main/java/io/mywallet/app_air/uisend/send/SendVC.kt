@@ -31,6 +31,7 @@ import io.mywallet.app_air.uicomponents.R as UIComponentsR
 import io.mywallet.app_air.uicomponents.adapter.implementation.holders.ListGapCell
 import io.mywallet.app_air.uicomponents.base.WNavigationBar
 import io.mywallet.app_air.uicomponents.base.WViewControllerWithModelStore
+import io.mywallet.app_air.uicomponents.base.WWindow
 import io.mywallet.app_air.uicomponents.base.showAlert
 import io.mywallet.app_air.uicomponents.commonViews.AccountSelectorView
 import io.mywallet.app_air.uicomponents.commonViews.AddressInputLayout
@@ -53,6 +54,7 @@ import io.mywallet.app_air.uicomponents.viewControllers.SendTokenVC
 import io.mywallet.app_air.uicomponents.widgets.CopyTextView
 import io.mywallet.app_air.uicomponents.widgets.WAlertLabel
 import io.mywallet.app_air.uicomponents.widgets.WButton
+import io.mywallet.app_air.uicomponents.widgets.WConstraintSet
 import io.mywallet.app_air.uicomponents.widgets.WEditText
 import io.mywallet.app_air.uicomponents.widgets.WFrameLayout
 import io.mywallet.app_air.uicomponents.widgets.WScrollView
@@ -76,6 +78,7 @@ import io.mywallet.app_air.walletbasecontext.theme.color
 import io.mywallet.app_air.walletbasecontext.utils.formatStartEndAddress
 import io.mywallet.app_air.walletbasecontext.utils.getDrawableCompat
 import io.mywallet.app_air.walletcontext.globalStorage.WGlobalStorage
+import io.mywallet.app_air.walletcontext.helpers.DNSHelpers
 import io.mywallet.app_air.walletcontext.helpers.WInterpolator
 import io.mywallet.app_air.walletcontext.utils.CoinUtils
 import io.mywallet.app_air.walletcontext.utils.VerticalImageSpan
@@ -96,6 +99,8 @@ import io.mywallet.app_air.walletcore.stores.ConfigStore
 import io.mywallet.app_air.walletcore.stores.RestrictedFeature
 import io.mywallet.app_air.walletcore.stores.TokenStore
 import java.lang.ref.WeakReference
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 @SuppressLint("ViewConstructor")
@@ -119,6 +124,13 @@ class SendVC(
 
     override val shouldDisplayBottomBar = false
 
+    override val isContentWidthCapped: Boolean
+        get() = !isInCenteredWindow
+
+    // 0 is no limit
+    private val maxContentWidthPx: Int
+        get() = if (isContentWidthCapped) WWindow.WIDE_LAYOUT_INNER_WIDTH_DP.dp else 0
+
     data class InitialValues(
         val address: String?,
         val amount: String? = null,
@@ -126,7 +138,9 @@ class SendVC(
         val comment: String? = null,
         val init: String? = null,
         // Fills the most the wallet can send of the token, as the Max button does, instead of `amount`
-        val isMaxAmount: Boolean = false
+        val isMaxAmount: Boolean = false,
+        // `amount` is a provider's order, which the recipient must get as it is
+        val isAmountExact: Boolean = false
     )
 
     private val isOffRampAllowed: Boolean
@@ -137,7 +151,8 @@ class SendVC(
 
     private val supportsCommentEncryption: Boolean
         get() {
-            return AccountStore.activeAccount?.supportsCommentEncryption == true &&
+            return uiState?.isMemoRequired != true &&
+                AccountStore.activeAccount?.supportsCommentEncryption == true &&
                 TokenStore.getToken(
                     viewModel.getTokenId()
                 )?.mBlockchain?.isEncryptedCommentSupported ==
@@ -153,6 +168,7 @@ class SendVC(
         }
 
     private var didAutoConfirm = false
+    private var isServiceTokenWarningPending = false
 
     private val segmentedDelegate = object : WClearSegmentedControl.Delegate {
         override fun onIndexChanged(to: Int, animated: Boolean) {
@@ -227,13 +243,7 @@ class SendVC(
             onTextEntered = { keyword ->
                 hideSuggestions()
                 focusAmount()
-                val addressInfo = viewModel.addressInfoFlow.value
-                if (addressInfo?.input == keyword) {
-                    updateAddressOverlay(addressInfo, keyword)
-                } else {
-                    viewModel.onDestinationEntered(keyword)
-                }
-                suggestionsBoxView.search(keyword, true)
+                enterAddress(keyword, isAutoselectAllowed = true)
             }
         ).apply {
             id = UIComponentsR.id.send_address_input
@@ -248,8 +258,10 @@ class SendVC(
                     hideSuggestions()
                     focusAmount()
                     viewModel.onInputDestination(address)
+                    setText(address)
                     switchTokenBasedOnChain(address)
                     viewModel.onDestinationEntered(address)
+                    showScamMarkIfNeeded()
                     true
                 }
             }
@@ -257,6 +269,8 @@ class SendVC(
                 if (hasFocus) {
                     showSuggestions()
                     suggestionsBoxView.search(getKeyword())
+                } else {
+                    showScamMarkIfNeeded()
                 }
             }
             addTextChangedListener { input ->
@@ -288,6 +302,7 @@ class SendVC(
                         hideSuggestions()
                         focusAmount()
                         viewModel.onDestinationEntered(addressInputView.getKeyword())
+                        showScamMarkIfNeeded()
                     }
 
                     savedAddress != null && savedAddress.chain == activeChainName -> {
@@ -295,11 +310,13 @@ class SendVC(
                         hideSuggestions()
                         focusAmount()
                         viewModel.onDestinationEntered(addressInputView.getKeyword())
+                        showScamMarkIfNeeded()
                     }
 
                     else -> suggestionsBoxView.search(addressInputView.getKeyword())
                 }
             }
+            onEmptyAreaTapped = ::finishAddressEditing
             viewController = WeakReference(this@SendVC)
         }
     }
@@ -518,7 +535,11 @@ class SendVC(
     }
 
     private val bottomReversedCornerViewUpsideDown: ReversedCornerViewUpsideDown by lazy {
-        ReversedCornerViewUpsideDown(context, scrollView).apply {
+        ReversedCornerViewUpsideDown(
+            context,
+            scrollView,
+            additionalTabletPadding = isSplitDetailPanel
+        ).apply {
             if (ignoreSideGuttering) {
                 setHorizontalPadding(0f)
             }
@@ -531,6 +552,7 @@ class SendVC(
             scrollView = scrollView,
             contentView = linearLayout,
             cornerView = bottomReversedCornerViewUpsideDown,
+            gradientSolidHeight = continueButtonVerticalMarginPx + continueButtonHeightPx,
             actionAreaHeight = { continueButtonSpaceHeightPx }
         )
     }
@@ -550,7 +572,6 @@ class SendVC(
             val destination = viewModel.inputStateFlow.value.destination.trim()
             val address = s?.toString() ?: ""
             if (destination == address) return
-            didConfirmDomainScamWarning = false
             viewModel.onInputDestination(address)
             if (address.isBlank()) {
                 viewModel.onDestinationEntered("")
@@ -570,6 +591,47 @@ class SendVC(
         }
 
         override fun afterTextChanged(s: Editable?) {}
+    }
+
+    private fun enterAddress(keyword: String, isAutoselectAllowed: Boolean) {
+        // The address a domain resolved to keeps the domain, which the domain-like
+        // warning and a switch of chain or network read. A contact auto-selected for
+        // a domain or for that address would replace the domain and its lookup; the
+        // user can still tap one.
+        val resolvedLookup = viewModel.getLookupResolvedTo(keyword)
+        val addressInfo = viewModel.addressInfoFlow.value?.takeIf { it.input == keyword }
+            ?: resolvedLookup
+        if (addressInfo != null) {
+            updateAddressOverlay(addressInfo, addressInfo.input)
+        } else {
+            viewModel.onDestinationEntered(keyword)
+        }
+        suggestionsBoxView.search(
+            keyword,
+            autoselect = isAutoselectAllowed &&
+                resolvedLookup == null &&
+                !DNSHelpers.isDnsDomain(keyword.trim())
+        )
+    }
+
+    /**
+     * Hiding the keyboard or tapping past the suggestions enters the typed text, so the form the suggestions cover
+     * comes back. Unlike Enter, it picks no suggestion and leaves the amount without focus: the keyboard can close for
+     * a look at the screen with half an address typed.
+     */
+    private fun finishAddressEditing() {
+        if (isDisappeared ||
+            !addressInputView.inputFieldHasFocus() ||
+            !suggestionsBoxView.isVisible
+        ) {
+            return
+        }
+        val keyword = addressInputView.getKeyword()
+        if (keyword.isBlank()) return
+        view.hideKeyboard(clearFocus = false)
+        addressInputView.resetInputFieldFocus()
+        hideSuggestions()
+        enterAddress(keyword, isAutoselectAllowed = false)
     }
 
     private fun focusAmount() {
@@ -781,7 +843,7 @@ class SendVC(
         }
 
         view.addHorizontalGuideline(bottomAreaController.guideline)
-        view.addView(scrollView, ViewGroup.LayoutParams(MATCH_PARENT, 0))
+        view.addView(scrollView, ViewGroup.LayoutParams(0, 0))
         view.addView(
             bottomReversedCornerViewUpsideDown,
             FrameLayout.LayoutParams(
@@ -819,8 +881,7 @@ class SendVC(
             toBottom(bottomReversedCornerViewUpsideDown)
             bottomToTop(continueButtonSpace, bottomAreaController.guideline)
             toCenterX(continueButtonSpace)
-            toStartPx(continueButton, 20.dp + systemBarStartInset)
-            toEndPx(continueButton, 20.dp + systemBarEndInset)
+            constrainContentWidth()
             bottomToTopPx(
                 continueButton,
                 bottomAreaController.guideline,
@@ -892,7 +953,14 @@ class SendVC(
             }
         }
 
+        // A required memo turns the encryption off by itself
+        collectFlow(viewModel.inputStateFlow.map { it.shouldEncrypt }.distinctUntilChanged()) {
+            updateCommentTitleLabel()
+        }
+
         collectFlow(viewModel.uiStateFlow) {
+            val previousState = uiState
+            uiState = it
             amountInputView.set(
                 it.uiInput,
                 viewModel.getConfirmationPageConfig()?.explainedFee?.supportsLegacyDetailsView ==
@@ -912,10 +980,14 @@ class SendVC(
                 !didAutoConfirm &&
                 it.uiButton.status == SendViewModel.ButtonStatus.Ready
             ) {
-                didAutoConfirm = true
-                openConfirmIfPossible()
+                didAutoConfirm = openConfirmIfPossible()
             }
             suggestionsBoxView.isEnabled = it.uiAddressSearch.enabled
+            updateCommentHint(it.isMemoRequired)
+            if (previousState?.isMemoRequired != it.isMemoRequired) updateCommentTitleLabel()
+            if (previousState?.isScamRecipient != it.isScamRecipient) {
+                updateScamMark(it.isScamRecipient)
+            }
         }
 
         collectFlow(viewModel.addressInfoFlow) { info ->
@@ -924,13 +996,11 @@ class SendVC(
                 return@collectFlow
             }
 
-            if (info?.input == destination) {
+            if (info == null) {
+                updateContinueButtonType(isScamRecipient())
+            } else if (info.input == destination) {
                 updateAddressOverlay(info, destination)
             }
-        }
-
-        collectFlow(viewModel.memoRequiredFlow) {
-            updateCommentHint(it)
         }
 
         collectFlow(viewModel.uiEventFlow) { event ->
@@ -1000,6 +1070,18 @@ class SendVC(
             navSegmentedControl.setItems(buildSegmentedItems(), 0, segmentedDelegate)
             updateCommentTitleLabel()
         }
+        lookUpDestinationAgainIfRequired()
+    }
+
+    private fun lookUpDestinationAgainIfRequired() {
+        val destination = viewModel.getDestinationToLookUpAgain() ?: return
+        // The name or scam mark over the address came from the last chain or network, and review
+        // takes the name from it. The new lookup shows its own once it ends.
+        addressInputView.clearAutocompleteResult()
+        if (addressInputView.getKeyword() != destination) {
+            addressInputView.setText(destination)
+        }
+        viewModel.onDestinationEntered(destination)
     }
 
     private fun presentOffRampSendMenu(anchorView: View) {
@@ -1039,13 +1121,19 @@ class SendVC(
         title2.setOnLongClickListener(null)
     }
 
-    private var didConfirmDomainScamWarning = false
+    /** The state the form shows, which review opens from */
+    private var uiState: SendViewModel.UiState? = null
 
-    private fun openConfirmIfPossible() {
+    /** Whether it opened review or the domain-like warning, or showed why review cannot open */
+    private fun openConfirmIfPossible(): Boolean {
+        val accountId = displayedAccount.accountId ?: return false
+        // The warning's Continue comes back here after the form may have changed under it
+        val readyConfig =
+            viewModel.getReadyConfirmationPageConfig(uiState, accountId) ?: return false
         if (showDomainScamWarningIfRequired()) {
-            return
+            return true
         }
-        viewModel.getConfirmationPageConfig()?.let { config ->
+        readyConfig.let { config ->
             val initialPreparation = viewModel.prepareTransfer(config, "")
             if (initialPreparation !is SendViewModel.TransferPreparation.Ready) {
                 Logger.e(
@@ -1061,7 +1149,7 @@ class SendVC(
                 initialPreparation.options,
                 viewModel.getTokenId(),
                 name = addressInputView.autocompleteResult?.name,
-                isScam = viewModel.addressInfoFlow.value?.isScam ?: false,
+                isScam = config.isScam == true || viewModel.addressInfoFlow.value?.isScam == true,
                 isSell = isSell,
                 shouldRequireFreshAuth = shouldRequireFreshAuth
             )
@@ -1126,7 +1214,11 @@ class SendVC(
                                                 .viewControllers.MfaActionConfirmVC.Chip(
                                                     leading = token,
                                                     text = chipText
-                                                )
+                                                ),
+                                            successToast = tokenSendSuccessToast(
+                                                config,
+                                                addressInputView.autocompleteResult?.name
+                                            )
                                         )
                                 val hasPasscodeScreen =
                                     navigationController?.viewControllers?.lastOrNull() is
@@ -1142,14 +1234,18 @@ class SendVC(
                                 showSubmissionError(MBridgeError.Type.UNEXPECTED_ERROR)
                                 return@launch
                             }
-                            sentActivityId = ActivityHelpers.getTxIdFromId(id)
-                            // Wait for Pending Activity event...
-                            receivedLocalActivities?.firstOrNull {
-                                it.getTxHash() == sentActivityId
-                            }
-                                ?.let {
-                                    checkReceivedActivity(it)
-                                }
+                            val navigationController = navigationController ?: return@launch
+                            val accountId = displayedAccount.accountId ?: return@launch
+                            finishTokenSendWithSuccessToast(
+                                navigationController,
+                                accountId,
+                                tokenSendSuccessToast(
+                                    config,
+                                    addressInputView.autocompleteResult?.name
+                                ),
+                                ActivityHelpers.getTxIdFromId(id),
+                                makeHeader = { vc.makePasscodeHeader() }
+                            )
                         } catch (e: JSWebViewBridge.ApiError) {
                             showSubmissionError(e.parsed)
                         }
@@ -1159,6 +1255,7 @@ class SendVC(
             view.hideKeyboard()
             push(vc)
         }
+        return true
     }
 
     private fun showSubmissionError(error: MBridgeError?) {
@@ -1220,8 +1317,14 @@ class SendVC(
             addressInputView.setText(destination)
             viewModel.onDestinationEntered(destination)
         }
+        lookUpDestinationAgainIfRequired()
         updateCommentViews()
-        showServiceTokenWarningIfRequired()
+        // The token picker calls back while it still covers this screen, where no dialog shows
+        if (isDisappeared) {
+            isServiceTokenWarningPending = true
+        } else {
+            showServiceTokenWarningIfRequired()
+        }
 
         if (isSell) return
         navSegmentedControl.setItems(
@@ -1273,24 +1376,60 @@ class SendVC(
         return ss
     }
 
+    private fun updateScamMark(isScam: Boolean) {
+        updateContinueButtonType(isScam)
+        if (isScam) {
+            // With no suggestions over the form, the user can go on to review from the address field
+            if (!suggestionsBoxView.isEnabled) addressInputView.resetInputFieldFocus()
+            showScamMarkIfNeeded()
+            return
+        }
+        if (addressInputView.autocompleteResult?.isScam != true) return
+        // The address outlives its mark after a switch to a chain or network where it is not a scam
+        addressInputView.clearAutocompleteResult()
+        viewModel.addressInfoFlow.value?.let { updateAddressOverlay(it, it.input) }
+    }
+
+    /**
+     * The mark covers the address field, so it waits until the user leaves the field. A picked name
+     * or a pasted address takes its place, and the same address looked up again emits nothing.
+     */
+    private fun showScamMarkIfNeeded() {
+        if (!isScamRecipient() || addressInputView.inputFieldHasFocus()) return
+        val info = viewModel.addressInfoFlow.value ?: SendViewModel.AddressInfo(
+            chain = TokenStore.getToken(viewModel.getTokenId())?.mBlockchain ?: return,
+            input = viewModel.inputStateFlow.value.destination.trim()
+        )
+        updateAddressOverlay(info, info.input)
+    }
+
+    /** The form's state follows the address with a delay, and the last address's mark does not count */
+    private fun isScamRecipient(): Boolean {
+        val state = uiState ?: return false
+        return state.isScamRecipient &&
+            state.inputState.input.destination == viewModel.inputStateFlow.value.destination
+    }
+
     private fun updateCommentHint(isMemoRequired: Boolean) {
-        commentInputView.hint =
-            LocaleController.getString(
-                if (isMemoRequired) "Required" else "Add a message, if needed"
-            )
+        val hint = LocaleController.getString(
+            if (isMemoRequired) "Required" else "Add a message, if needed"
+        )
+        if (commentInputView.hint?.toString() != hint) {
+            commentInputView.hint = hint
+        }
     }
 
     private fun updateAddressOverlay(info: SendViewModel.AddressInfo, destination: String) {
         val resolved = info.resolvedAddress
         val name = info.addressName
-        val isScam = info.isScam == true
+        val isScam = info.isScam == true || isScamRecipient()
         updateContinueButtonType(isScam)
         if (isScam) {
             val address = resolved ?: destination
             return addressInputView.setScamAddress(
                 MSavedAddress(
                     address = address,
-                    name = address,
+                    name = name ?: address,
                     chain = info.chain.name
                 )
             )
@@ -1326,6 +1465,7 @@ class SendVC(
                 viewModel.onDestinationEntered(address)
             }
             if (it.isMaxAmount) viewModel.onInputMaxButton()
+            val isAmountExact = it.isAmountExact
             it.amount?.let { amountBigDecimalString ->
                 val token = TokenStore.getToken(initialTokenId ?: TONCOIN_TOKEN_ID)
                 token?.let {
@@ -1335,7 +1475,7 @@ class SendVC(
                                 amountBigInt,
                                 token.decimals
                             ).stripTrailingZeros().toPlainString()
-                            viewModel.onInputAmount(amountToSet)
+                            viewModel.onInputAmount(amountToSet, isExact = isAmountExact)
                         }
                 }
             }
@@ -1355,12 +1495,16 @@ class SendVC(
     }
 
     override fun insetsUpdated() {
+        val wasKeyboardOpen = isKeyboardOpen
         super.insetsUpdated()
+        if (wasKeyboardOpen && !isKeyboardOpen) {
+            finishAddressEditing()
+        }
         scrollView.setPaddingRelative(
-            ViewConstants.HORIZONTAL_PADDINGS.dp + systemBarStartInset,
+            ViewConstants.HORIZONTAL_PADDINGS.dp,
             (navigationController?.getSystemBars()?.top ?: 0) +
                 WNavigationBar.DEFAULT_HEIGHT.dp,
-            ViewConstants.HORIZONTAL_PADDINGS.dp + systemBarEndInset,
+            ViewConstants.HORIZONTAL_PADDINGS.dp,
             0
         )
         scrollView.clipToPadding = false
@@ -1368,11 +1512,22 @@ class SendVC(
         if (showSuggestionAnimatorInProgress) {
             return
         }
-        view.setConstraints {
-            toStartPx(continueButton, 20.dp + systemBarStartInset)
-            toEndPx(continueButton, 20.dp + systemBarEndInset)
+        view.setConstraints { constrainContentWidth() }
+        bottomReversedCornerViewUpsideDown.apply {
+            setSideInsets(systemBarStartInset.toFloat(), systemBarEndInset.toFloat())
+            setMaxContentWidth(maxContentWidthPx.toFloat())
         }
         bottomAreaController.insetsUpdated()
+    }
+
+    private fun WConstraintSet.constrainContentWidth() {
+        val maxWidth = maxContentWidthPx
+        toStartPx(scrollView, systemBarStartInset)
+        toEndPx(scrollView, systemBarEndInset)
+        constrainMaxWidth(scrollView.id, maxWidth)
+        toStartPx(continueButton, 20.dp + systemBarStartInset)
+        toEndPx(continueButton, 20.dp + systemBarEndInset)
+        constrainMaxWidth(continueButton.id, (maxWidth - 40.dp).coerceAtLeast(0))
     }
 
     private fun updateCommentViews() {
@@ -1407,10 +1562,11 @@ class SendVC(
     }
 
     private fun showDomainScamWarningIfRequired(): Boolean {
-        if (didConfirmDomainScamWarning) {
+        val accountId = displayedAccount.accountId
+        if (viewModel.didConfirmDomainScamWarning(accountId)) {
             return false
         }
-        val destination = viewModel.inputStateFlow.value.destination.trim()
+        val destination = viewModel.getEnteredDestination()
         if (!ScamDetectionHelpers.shouldShowDomainScamWarning(destination)) {
             return false
         }
@@ -1420,7 +1576,7 @@ class SendVC(
                 ScamDetectionHelpers.domainScamWarningMessage(),
                 button = LocaleController.getString("Continue"),
                 buttonPressed = {
-                    didConfirmDomainScamWarning = true
+                    viewModel.confirmDomainScamWarning(accountId)
                     openConfirmIfPossible()
                 },
                 secondaryButton = LocaleController.getString("Close"),
@@ -1437,6 +1593,13 @@ class SendVC(
             )
         }
         return true
+    }
+
+    override fun viewDidAppear() {
+        super.viewDidAppear()
+        if (!isServiceTokenWarningPending) return
+        isServiceTokenWarningPending = false
+        showServiceTokenWarningIfRequired()
     }
 
     private fun showServiceTokenWarningIfRequired() {
@@ -1482,56 +1645,8 @@ class SendVC(
         updateCommentViews()
     }
 
-    private var sentActivityId: String? = null
-    private var receivedLocalActivities: ArrayList<MApiTransaction>? = null
-    private fun checkReceivedActivity(receivedActivity: MApiTransaction) {
-        val accountId = displayedAccount.accountId ?: return
-        if (sentActivityId == null) {
-            // Send in-progress, cached received local activity to process on send api callback is called
-            if (receivedActivity.isLocal()) {
-                if (receivedLocalActivities == null) receivedLocalActivities = ArrayList()
-                receivedLocalActivities?.add(receivedActivity)
-            }
-            return
-        }
-
-        val txMatch =
-            receivedActivity is MApiTransaction.Transaction &&
-                sentActivityId == receivedActivity.getTxHash()
-        if (!txMatch) {
-            return
-        }
-
-        sentActivityId = null
-        WalletCore.unregisterObserver(this)
-        if (window?.topNavigationController != navigationController) {
-            window?.dismissNav(navigationController)
-            return
-        }
-        window?.dismissLastNav {
-            WalletCore.notifyEvent(
-                WalletEvent.OpenActivity(
-                    accountId,
-                    receivedActivity
-                )
-            )
-        }
-    }
-
     override fun onWalletEvent(walletEvent: WalletEvent) {
         when (walletEvent) {
-            is WalletEvent.NewLocalActivities -> {
-                walletEvent.localActivities?.forEach {
-                    checkReceivedActivity(it)
-                }
-            }
-
-            is WalletEvent.ReceivedPendingActivities -> {
-                walletEvent.pendingActivities?.forEach {
-                    checkReceivedActivity(it)
-                }
-            }
-
             is WalletEvent.AccountSavedAddressesChanged -> {
                 suggestionsBoxView.search(addressInputView.getKeyword())
             }

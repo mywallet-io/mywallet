@@ -21,6 +21,7 @@ abstract class WalletEvent {
     data object PerpsAssetsUpdated : WalletEvent()
 
     /** Streamed market prices replaced the catalogue's in [io.mywallet.app_air.walletcore.stores.PerpsStore] */
+    data class PerpsPreviewPriceChanged(val accountId: String, val assetId: String) : WalletEvent()
     data object PerpsPricesUpdated : WalletEvent()
 
     /** Rows already drawn may be named differently, as an addon learned more about the transfers it names */
@@ -99,6 +100,9 @@ abstract class WalletEvent {
     data object SideGuttersChanged : WalletEvent()
     data object FuturesAvailabilityChanged : WalletEvent()
 
+    /** The number of activities the cards of Futures list before Show All changed */
+    data object FuturesActivitiesLimitChanged : WalletEvent()
+
     /** An addon was turned on or off, so its tabs, rows and sections come or go */
     data object AddonsChanged : WalletEvent()
     data object AppTabsChanged : WalletEvent()
@@ -151,9 +155,13 @@ abstract class WalletEvent {
     data object HomeNftCollectionsUpdated : WalletEvent()
     data class NftDomainExpirationDismissed(val accountId: String) : WalletEvent()
     data class ByChainUpdated(val accountId: String) : WalletEvent()
+    data class WalletVersionsChanged(val accountId: String) : WalletEvent()
 
     data object AppForeground : WalletEvent()
     data object AppBackground : WalletEvent()
+
+    /** The lock screen came over the app */
+    data object AppLocked : WalletEvent()
 
     data class AgentThreadDeleted(val threadId: String) : WalletEvent()
 }

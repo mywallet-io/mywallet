@@ -36,7 +36,9 @@ data class MApiCheckTransactionDraftOptions(
     val tokenAddress: String?,
     val stateInit: String?,
     val allowGasless: Boolean?,
-    val payload: ApiTransferPayload?
+    val payload: ApiTransferPayload?,
+    /** The recipient gets exactly `amount`: the SDK never sends the full balance with the fee taken from it */
+    val isAmountExact: Boolean? = null
 )
 
 sealed class ApiTransferPayload {
@@ -149,6 +151,8 @@ data class MApiSubmitTransferOptions(
     /** Required only for mnemonic accounts */
     val enclaveToken: String,
     val amount: BigInteger,
+    /** The recipient gets exactly `amount`: the SDK never sends the full balance with the fee taken from it */
+    val isAmountExact: Boolean? = null,
     /** To cap the fee in TRON transfers */
     val fee: BigInteger? = null,
     val noFeeCheck: Boolean? = false,
@@ -157,7 +161,8 @@ data class MApiSubmitTransferOptions(
     val isGasless: Boolean? = null,
     val dieselAmount: BigInteger? = null,
     val isGaslessWithStars: Boolean? = null,
-    val gaslessTransaction: String? = null
+    val gaslessTransaction: String? = null,
+    val mintCardType: ApiMyWalletCardType? = null
 )
 
 @JsonClass(generateAdapter = false)
@@ -236,6 +241,9 @@ enum class MApiAnyDisplayError {
 
     @Json(name = "IncorrectDeviceTime")
     INCORRECT_DEVICE_TIME,
+
+    @Json(name = "MintCardQuoteExpired")
+    MINT_CARD_QUOTE_EXPIRED,
 
     @Json(name = "UnsuccesfulTransfer")
     UNSUCCESSFUL_TRANSFER,
@@ -323,7 +331,9 @@ enum class MApiAnyDisplayError {
                         "The time on your device is incorrect, sync it " +
                             "and try again."
 
-                    UNSUCCESSFUL_TRANSFER -> "Transfer was unsuccessful. Try again later."
+                    MINT_CARD_QUOTE_EXPIRED -> "MintCardQuoteExpired"
+
+                    UNSUCCESSFUL_TRANSFER -> "\$action_status_unknown_description"
 
                     MFA_NFT_BATCH_LIMIT -> "MFA NFT transfers support up to 4 NFTs at a time."
 

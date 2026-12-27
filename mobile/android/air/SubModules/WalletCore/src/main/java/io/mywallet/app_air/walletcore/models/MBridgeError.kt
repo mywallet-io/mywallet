@@ -23,6 +23,7 @@ sealed interface MBridgeError {
         CONCURRENT_TRANSACTION("ConcurrentTransaction"),
         TELEGRAM_WALLET_CONTRACT_MISMATCH("TelegramWalletContractMismatch"),
         TELEGRAM_WALLET_PUBLIC_KEY_MISMATCH("TelegramWalletPublicKeyMismatch"),
+        FOREIGN_RESERVE_KEYS("ForeignReserveKeys"),
         ADDRESS_DOES_NOT_EXIST("AddressDoesNotExist"),
         NOT_A_TOKEN_ADDRESS("NotATokenAddress"),
 
@@ -34,7 +35,9 @@ sealed interface MBridgeError {
         INSUFFICIENT_LIQUIDITY("Insufficient liquidity"),
         SWAP_QUOTE_UNAVAILABLE("No swap quote available"),
         SWAP_ROUTERS_UNAVAILABLE("Swap routers are unavailable"),
+        SWAP_SAFETY_CHECK_FAILED("SwapSafetyCheckFailed"),
         UNSUCCESSFUL_TRANSFER("UnsuccesfulTransfer"),
+        MINT_CARD_QUOTE_EXPIRED("MintCardQuoteExpired"),
         CANCELED_BY_THE_USER("Canceled by the user"),
         HARDWARE_OUTDATED("HardwareOutdated"),
         HARDWARE_BLIND_SIGNING_NOT_ENABLED("BlindSigningNotEnabled"),
@@ -109,6 +112,8 @@ sealed interface MBridgeError {
                     "\$mfa_recovery_not_confirmed"
                 )
 
+                Type.MINT_CARD_QUOTE_EXPIRED -> LocaleController.getString("MintCardQuoteExpired")
+
                 Type.CONCURRENT_TRANSACTION -> LocaleController.getString(
                     "Another transaction was sent from this wallet simultaneously. Please try again."
                 )
@@ -119,6 +124,10 @@ sealed interface MBridgeError {
 
                 Type.TELEGRAM_WALLET_PUBLIC_KEY_MISMATCH -> LocaleController.getString(
                     "Telegram Wallet public key does not match this seed. The wallet may have rotated its key."
+                )
+
+                Type.FOREIGN_RESERVE_KEYS -> LocaleController.getString(
+                    "\$qday_foreign_keys_error"
                 )
 
                 Type.ADDRESS_DOES_NOT_EXIST -> LocaleController.getString("Address doesn't exist")
@@ -165,7 +174,15 @@ sealed interface MBridgeError {
                     "\$swap_service_unavailable"
                 )
 
-                Type.UNSUCCESSFUL_TRANSFER,
+                Type.SWAP_SAFETY_CHECK_FAILED -> LocaleController.getString(
+                    "\$swap_safety_check_failed"
+                )
+
+                // The SDK answers so when it cannot tell whether the transfer reached the network
+                Type.UNSUCCESSFUL_TRANSFER -> LocaleController.getString(
+                    "\$action_status_unknown_description"
+                )
+
                 Type.EVM_USER_OPERATION_FAILED -> LocaleController.getString(
                     "Transfer was unsuccessful. Try again later."
                 )

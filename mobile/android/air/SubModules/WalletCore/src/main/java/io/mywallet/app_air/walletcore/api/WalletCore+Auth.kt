@@ -20,8 +20,10 @@ import io.mywallet.app_air.walletcontext.sdkStorage.WSdkStorage
 import io.mywallet.app_air.walletcontext.secureStorage.WSecureStorage
 import io.mywallet.app_air.walletcore.JSWebViewBridge
 import io.mywallet.app_air.walletcore.POPULAR_WALLET_VERSIONS
+import io.mywallet.app_air.walletcore.TON_CHAIN
 import io.mywallet.app_air.walletcore.WalletCore
 import io.mywallet.app_air.walletcore.WalletEvent
+import io.mywallet.app_air.walletcore.afterBridgeMessages
 import io.mywallet.app_air.walletcore.helpers.LegacyMigration
 import io.mywallet.app_air.walletcore.helpers.PoisoningCacheHelper
 import io.mywallet.app_air.walletcore.models.MAccount
@@ -297,7 +299,13 @@ fun WalletCore.activateAccount(
     }
 
     fun fetch() {
+        // `fetchAccount` sets the active account, so a change that another one replaced must stop before it
+        if (nextAccountId != accountId) {
+            onSkipped?.invoke()
+            return
+        }
         fetchAccount(accountId) { account, err ->
+            // `fetchAccount` calls back again with an error if the code below throws after the change has completed
             if (nextAccountId != accountId) {
                 onSkipped?.invoke()
                 return@fetchAccount
@@ -363,6 +371,8 @@ fun WalletCore.activateAccount(
                         WalletCore.notifyEvent(WalletEvent.AccountChangeAborted)
                         callback(null, error)
                     } else {
+                        loadMissingTonVersion(accountId, scope)
+                        checkReserveKeySupport(accountId, scope)
                         fetch()
                     }
                 }
@@ -370,6 +380,33 @@ fun WalletCore.activateAccount(
         }
     } else {
         fetch()
+    }
+}
+
+// An account saved before Android kept its version reads it from the SDK record, which needs no network
+private fun WalletCore.loadMissingTonVersion(accountId: String, scope: CoroutineScope) {
+    val ton = AccountStore.accountById(accountId)?.byChain?.get(TON_CHAIN) ?: return
+    if (ton.version != null) return
+    scope.launch {
+        runCatching { call(ApiMethod.Auth.LoadAccountsWalletVersions(listOf(accountId))) }
+    }
+}
+
+// Asked on every activation, since an account id can come back with another wallet
+private fun WalletCore.checkReserveKeySupport(accountId: String, scope: CoroutineScope) {
+    val account = AccountStore.accountById(accountId) ?: return
+    if (account.accountType != MAccount.AccountType.MNEMONIC ||
+        !account.isChainSupported(TON_CHAIN)
+    ) {
+        return
+    }
+    scope.launch {
+        val isSupported =
+            runCatching { call(ApiMethod.ReserveKeys.CheckSupport(accountId)) }.getOrNull()
+                ?: return@launch
+        if (AccountStore.setReserveKeySupport(account, isSupported)) {
+            notifyEvent(WalletEvent.ByChainUpdated(accountId))
+        }
     }
 }
 
@@ -394,6 +431,11 @@ fun WalletCore.fetchAccount(accountId: String, callback: (MAccount?, MBridgeErro
     }
 }
 
+private fun notificationsRemovalContext() = JSONObject().apply {
+    put("userToken", WGlobalStorage.getPushNotificationsToken())
+    put("temporaryAccountIds", JSONArray(WGlobalStorage.temporaryAddedAccountIds.toList()))
+}
+
 fun WalletCore.resetAccounts(callback: (Boolean?, MBridgeError?) -> Unit) {
     val accountIds = WGlobalStorage.accountIds()
 
@@ -403,7 +445,8 @@ fun WalletCore.resetAccounts(callback: (Boolean?, MBridgeError?) -> Unit) {
     val accountIdsBeforeReset = storedAccountIds()
     AccountStore.updateActiveAccount(null)
     fun wipeNativeState() {
-        AirPushNotifications.unsubscribeAll(shouldResetNews = true)
+        // The splash screen also clears empty wallet storage on first launch.
+        AirPushNotifications.clearAccounts(shouldResetNews = accountIdsBeforeReset.isNotEmpty())
         WalletCore.stores.forEach { it.wipeData() }
         WSdkStorage.clearStorage()
         WalletCore.enclaveReset()
@@ -413,14 +456,18 @@ fun WalletCore.resetAccounts(callback: (Boolean?, MBridgeError?) -> Unit) {
         WalletCore.notifyEvent(WalletEvent.AccountsReset)
     }
     if (!isBridgeReady) {
-        wipeNativeState()
-        callback(true, null)
+        // A bridge closed during a renderer restart can still have storage writes queued, and they must not bring the
+        // wallets back after the wipe
+        afterBridgeMessages {
+            wipeNativeState()
+            callback(true, null)
+        }
         return
     }
     isResettingAccounts = true
     bridge?.callApi(
         "resetAccounts",
-        "[]"
+        "[${notificationsRemovalContext()}]"
     ) { result, error ->
         isResettingAccounts = false
         if (error != null || result == null) {
@@ -455,8 +502,6 @@ fun WalletCore.removeAccount(
         AccountStore.updateActiveAccount(null)
         WalletCore.nextAccountId = nextAccountId
     }
-    val quotedAccountId = JSONObject.quote(accountId)
-    val quotedNextAccountId = nextAccountId?.let { JSONObject.quote(nextAccountId) }
     val newestActivitiesTimestampByTokenId =
         nextAccountId?.let {
             ActivityStore.getNewestActivityTimestamps(nextAccountId) ?: JSONObject()
@@ -470,10 +515,13 @@ fun WalletCore.removeAccount(
     }
     activeBridge.callApi(
         "removeAccount",
-        nextAccountId?.let {
-            "[$quotedAccountId, $quotedNextAccountId, $newestActivitiesTimestampByTokenId]"
-        }
-            ?: "[$quotedAccountId]"
+        JSONArray().apply {
+            put(accountId)
+            put(nextAccountId ?: JSONObject.NULL)
+            put(newestActivitiesTimestampByTokenId ?: JSONObject.NULL)
+            put(false)
+            put(notificationsRemovalContext())
+        }.toString()
     ) { result, error ->
         if (error != null || result == null) {
             abortAccountChange()

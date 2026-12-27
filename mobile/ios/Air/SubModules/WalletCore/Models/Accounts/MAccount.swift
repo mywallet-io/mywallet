@@ -84,6 +84,17 @@ extension MAccount {
         guard let chain, chain.isSupported else { return false }
         return byChain[chain.rawValue] != nil
     }
+
+    /// Whether the account can connect to a dApp: with the dApp's chains that it has, which must include each
+    /// required one
+    public func supports(dappChains: [ApiDappSessionChain]) -> Bool {
+        guard !dappChains.isEmpty else { return true }
+        func canUse(_ request: ApiDappSessionChain) -> Bool {
+            supports(chain: request.chain) && (request.requiresMatchingNetwork != true || request.network == network)
+        }
+        return dappChains.allSatisfy { $0.isRequired != true || canUse($0) }
+            && dappChains.contains(where: canUse)
+    }
     
     public var supportedChains: Set<ApiChain> {
         Set(byChain.compactMap { chain, _ in ApiChain(rawValue: chain) }.filter(\.isSupported))
@@ -125,8 +136,9 @@ extension MAccount {
         network == .mainnet && !isHardware && supportsSend && !ConfigStore.shared.shouldRestrictSwaps
     }
 
+    /// WalletConnect Pay pays from an EVM network or Solana, as the SDK offers it the account's addresses on them
     public var supportsWalletConnectPay: Bool {
-        type == .mnemonic && isMultichain
+        !isView && supportedChains.contains { $0.isEvm || $0 == .solana }
     }
     
     public var supportsEarn: Bool {
@@ -315,4 +327,52 @@ public extension MAccount {
 
 public func getNetwork(accountId: String) -> ApiNetwork {
     accountId.contains("testnet") ? .testnet  : .mainnet
+}
+
+// The SDK's answers by account and TON address, since an account id can come back with another wallet
+private let reserveKeySupportByWallet = UnfairLock<[String: Bool]>(initialState: [:])
+
+extension MAccount {
+    /// Reserve keys are derived from a recovery phrase, so only a phrase-based TON wallet can publish them
+    public var supportsReserveKeys: Bool {
+        guard mayPublishReserveKeys else { return false }
+        let key = reserveKeyWalletKey
+        return reserveKeySupportByWallet.withLock { $0[key] } != false
+    }
+
+    /// Asks the SDK on every call and keeps its answer for `supportsReserveKeys`: a wallet imported from a private key
+    /// looks like a phrase wallet everywhere else, and its address can come back with a phrase. A failed call throws,
+    /// so it is never read as an answer.
+    public func checkReserveKeySupport() async throws -> Bool {
+        guard mayPublishReserveKeys else { return false }
+        let key = reserveKeyWalletKey
+        let isSupported = try await Api.checkReserveKeySupport(accountId: id)
+        // The SDK answers by account id, which can hold another wallet by now
+        if AccountStore.accountsById[id]?.reserveKeyWalletKey == key {
+            reserveKeySupportByWallet.withLock { $0[key] = isSupported }
+        }
+        return isSupported
+    }
+
+    /// Tells apart the wallets that one account id can hold over time
+    public var reserveKeyWalletKey: String { "\(id):\(getAddress(chain: .ton) ?? "")" }
+
+    private var mayPublishReserveKeys: Bool {
+        // The record is a transfer, so a wallet that cannot send during 2FA removal cannot publish it
+        guard type == .mnemonic, secretState?.isRecoveryRequired != true, supports(chain: .ton), supportsSend else {
+            return false
+        }
+        // A wallet the home screen calls a potential scam cannot sign the record, and a top-up there is lost
+        if let state = getChainInfo(chain: .ton)?.extensionState, state.hasUnknownExtension, !state.isSignatureAllowed {
+            return false
+        }
+        // A wallet under the multisig scam warning is not invited to pay for anything
+        guard !byChain.values.contains(where: { $0.isMultisig == true }) else { return false }
+        guard let version = currentTonWalletVersion else { return false }
+        // A Telegram Wallet cannot publish them, and a V1 wallet sends nothing from the transfer the SDK signs
+        switch ApiTonWalletVersion(rawValue: version) {
+        case .telegram, .simpleR1, .simpleR2, .simpleR3: return false
+        default: return true
+        }
+    }
 }

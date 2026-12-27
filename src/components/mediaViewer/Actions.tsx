@@ -9,6 +9,8 @@ import {
   selectCurrentAccountSettings,
   selectCurrentAccountState,
   selectIsCurrentAccountReadOnly,
+  selectIsFetchedNftOwnedByCurrentAccount,
+  selectTestCardReturnExpiry,
   selectTonDnsLinkedAddress,
 } from '../../global/selectors';
 import buildClassName from '../../util/buildClassName';
@@ -40,12 +42,16 @@ type StateProps = {
   cardBackgroundNft?: ApiNft;
   accentColorNft?: ApiNft;
   isViewMode: boolean;
+  /** The viewer was opened from a fetched NFT that names another owner */
+  isOwnedByOther?: boolean;
+  testCardReturnExpiresAt?: number;
   isTestnet?: boolean;
   selectedExplorerId?: string;
 };
 
 const SHOULD_CLOSE_VIEWER_HANDLERS: NftMenuHandler[] = [
   'send',
+  'returnTestCard',
   'renew',
   'burn',
   'collection',
@@ -63,6 +69,8 @@ function Actions({
   cardBackgroundNft,
   accentColorNft,
   isViewMode,
+  isOwnedByOther,
+  testCardReturnExpiresAt,
   isTestnet,
   selectedExplorerId,
   onClose,
@@ -87,6 +95,8 @@ function Actions({
   const { menuItems, handleMenuItemSelect } = useNftMenu({
     nft,
     isViewMode,
+    canManage: !isViewMode && !isOwnedByOther,
+    testCardReturnExpiresAt,
     dnsExpireInDays,
     linkedAddress,
     isNftBlacklisted,
@@ -146,8 +156,15 @@ export default memo(withGlobal<OwnProps>((global, { mediaId }): StateProps => {
   if (!mediaId || mediaType !== MediaType.Nft) return { isViewMode };
 
   const { byAddress, dnsExpiration } = selectCurrentAccountState(global)?.nfts || {};
-  const nft = byAddress?.[mediaId];
-  if (!nft) return { isViewMode };
+  const storedNft = byAddress?.[mediaId];
+  if (!storedNft) return { isViewMode };
+
+  // The viewer pages through the list, and the fetched NFT applies only to itself
+  const { fetchedNft } = global.mediaViewer;
+  const isFetchedNftShown = fetchedNft?.address === mediaId && fetchedNft.chain === storedNft.chain;
+  const nft = isFetchedNftShown ? fetchedNft : storedNft;
+  const isOwnedByOther = isFetchedNftShown && !selectIsFetchedNftOwnedByCurrentAccount(global, fetchedNft);
+  const canReturnTestCard = !isOwnedByOther && !nft.isOnSale;
 
   const { blacklistedNftAddresses, whitelistedNftAddresses } = selectCurrentAccountState(global) || {};
   const { cardBackgroundNft, accentColorNft } = selectCurrentAccountSettings(global) || {};
@@ -162,6 +179,8 @@ export default memo(withGlobal<OwnProps>((global, { mediaId }): StateProps => {
     cardBackgroundNft,
     accentColorNft,
     isViewMode,
+    isOwnedByOther,
+    testCardReturnExpiresAt: canReturnTestCard ? selectTestCardReturnExpiry(global, nft) : undefined,
     isTestnet: global.settings.isTestnet,
     selectedExplorerId: global.settings.selectedExplorerIds?.[nft.chain],
     linkedAddress,

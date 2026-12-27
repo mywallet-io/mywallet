@@ -6,6 +6,8 @@ import type {
   ApiActivityTimestamps,
   ApiAgentSupportEntryPoint,
   ApiBackendConfig,
+  ApiCardInfo,
+  ApiCardsInfo,
   ApiChain,
   ApiCurrencyRates,
   ApiForeignStakingPromotion,
@@ -13,27 +15,34 @@ import type {
   ApiMfa,
   ApiNetwork,
   ApiSwapAsset,
+  ApiTonExtensionState,
   ApiUpdate,
   ApiUpdateAccountBanners,
   ApiUpdateAccountConfig,
   ApiUpdateBalances,
   ApiUpdateConfig,
   ApiUpdatingStatus,
+  ApiWalletCardChange,
+  ApiWalletCardVisit,
   OnApiUpdate,
 } from '../types';
 
-import { NO_EXTRA_FEATURES } from '../../config';
+import { IS_AIR_APP, IS_GRAMWALLET, MINT_START_POLL_JITTER_MS, NO_EXTRA_FEATURES } from '../../config';
 import { parseAccountId } from '../../util/account';
 import { getActivityTokenIds, getIsActivitySuitableForFetchingTimestamp } from '../../util/activities';
 import { parseAgentProtocolVersion } from '../../util/agent/agentOverride';
 import { areDeepEqual } from '../../util/areDeepEqual';
 import { getChainConfig, getOrderedAccountChains } from '../../util/chain';
 import { toDecimal } from '../../util/decimals';
+import Deferred from '../../util/Deferred';
+import { onAppResume } from '../../util/focusAwareDelay';
 import { formatNumber } from '../../util/formatNumber';
-import { omit } from '../../util/iteratees';
+import { hasMintCardTiers, isSupportedHomeBanner } from '../../util/homeBanner';
+import { mapValues, omit } from '../../util/iteratees';
 import { logDebugError } from '../../util/logs';
+import { supportsGramCardMint } from '../../util/mintCardPayment';
 import { OrGate } from '../../util/orGate';
-import { createTaskQueue, throttle } from '../../util/schedulers';
+import { createTaskQueue, pause, throttle } from '../../util/schedulers';
 import { buildTokenId } from '../../util/tokenId';
 import { getChainByTokenId, getNativeToken } from '../../util/tokens';
 import { getApiAddon } from '../addons';
@@ -51,11 +60,13 @@ import {
   getBackendConfigCacheSync,
   getIsAddonAvailable,
   getIsFuturesAvailable,
+  getIsTinyAsrEnabled,
   getStakingCommonCache,
   getStakingCommonCacheSync,
   resetFeatureAvailability,
   setBackendConfigCache,
 } from '../common/cache';
+import { startCardEdit } from '../common/cardEdits';
 import {
   forgetAllHeldTokens,
   forgetHeldTokens,
@@ -63,6 +74,7 @@ import {
   forgetOtherNetworksHeldTokens,
   recordHeldTokens,
 } from '../common/heldTokens';
+import { getAccountConfigPreferences, prepareTinyAsr, saveAirDictationMode } from '../common/other';
 import {
   applyPendingBalances,
   clearAllPendingBalances,
@@ -102,6 +114,7 @@ import {
   requireSwapMethods,
 } from './optional';
 import { resolveDataPreloadPromise } from './preload';
+import { followDepositReceipts } from './transfer';
 
 const CURRENCY_RATES_INTERVAL = { focused: MINUTE, notFocused: 5 * MINUTE };
 const CURRENCY_RATES_FALLBACK_DELAY = 5 * SEC;
@@ -115,8 +128,14 @@ const AGENT_SUPPORT_ENTRY_POINTS: ApiAgentSupportEntryPoint[] = [
 ];
 
 const ACCOUNT_CONFIG_INTERVAL = { focused: 5 * MINUTE, notFocused: 10 * MINUTE };
+const ACCOUNT_CONFIG_MIN_INTERVAL = 15 * SEC;
 const FOREIGN_STAKING_INTERVAL = { focused: 15 * MINUTE, notFocused: 30 * MINUTE };
 const MFA_INTERVAL = MINUTE;
+/** The backend may set the mint-start jitter window, but never to more than this */
+const MINT_START_POLL_JITTER_MAX_MS = MINUTE;
+const MINT_START_POLL_MAX_ATTEMPTS = 6;
+const MINT_START_RETRY_BASE_DELAY = 2 * SEC;
+const MINT_START_RETRY_MAX_DELAY = MINUTE;
 
 /** Lets the balances of the several polled wallets arrive before the details of their new tokens are requested */
 const TOKEN_DETAILS_THROTTLE = 3 * SEC;
@@ -134,8 +153,16 @@ let activePollingAccountId: string | undefined;
 let activeAccountTimestamps: ApiActivityTimestamps = {};
 let activeAccountConfigPolling: ReturnType<typeof setupAccountConfigPolling> | undefined;
 let activeForeignStakingPolling: ReturnType<typeof setupForeignStakingPolling> | undefined;
+/** The window the backend set in the last account config it sent, or the default */
+let mintStartPollJitterMs = MINT_START_POLL_JITTER_MS;
+/** The polls after a mint start that run now, with the account config polling they run on */
+let mintStartPolling: {
+  polling: ReturnType<typeof setupAccountConfigPolling> | undefined;
+  promise: Promise<void>;
+} | undefined;
 const foreignPromotionsByAccount = new Map<string, ApiForeignStakingPromotion>();
 let configUpdateGeneration = 0;
+let appliedConfigGeneration = 0;
 let updatePerpsPositionsPolling: NoneToVoidFunction | undefined;
 let updateAddonPolling: NoneToVoidFunction | undefined;
 let activeAccountPollingGeneration = 0;
@@ -186,7 +213,9 @@ export function initPolling(_onUpdate: OnApiUpdate) {
     !NO_EXTRA_FEATURES && requireStakingMethods().tryUpdateStakingCommonData(),
   ]).then(() => resolveDataPreloadPromise());
 
+  const shouldStopDictation = getIsTinyAsrEnabled();
   resetFeatureAvailability();
+  if (IS_AIR_APP || shouldStopDictation) void prepareTinyAsr().catch(() => undefined);
   updatePerpsPositionsPolling?.();
   updateAddonPolling?.();
   void tryUpdateConfig();
@@ -197,8 +226,10 @@ export function initPolling(_onUpdate: OnApiUpdate) {
 }
 
 export async function destroyPolling() {
-  configUpdateGeneration += 1;
+  appliedConfigGeneration = ++configUpdateGeneration;
+  const shouldStopDictation = getIsTinyAsrEnabled();
   resetFeatureAvailability();
+  if (!IS_AIR_APP && shouldStopDictation) void prepareTinyAsr().catch(() => undefined);
   stopCommonBackendPolling?.();
   stopCommonBackendPolling = undefined;
   activeCurrencyRatesPolling = undefined;
@@ -477,19 +508,30 @@ async function tryUpdateSwapTokens(
   }
 }
 
+function parseEnabledFeatures(value: unknown) {
+  return Array.isArray(value) ? value.filter((name): name is string => typeof name === 'string') : undefined;
+}
+
 export async function tryUpdateConfig() {
   const generation = ++configUpdateGeneration;
   try {
     const rawConfig = await callBackendGet<ApiBackendConfig>('/utils/get-config');
-    if (generation !== configUpdateGeneration) return;
+    if (generation <= appliedConfigGeneration) return;
+    appliedConfigGeneration = generation;
 
     const config = {
       ...rawConfig,
       agentProtocolVersion: parseAgentProtocolVersion(rawConfig.agentProtocolVersion),
+      enabledFeatures: parseEnabledFeatures(rawConfig.enabledFeatures),
     };
     const wasFuturesEnabled = getIsFuturesAvailable();
     const wasAddonEnabled = getIsAddonAvailable();
+    const wasTinyAsrEnabled = getIsTinyAsrEnabled();
     setBackendConfigCache(config);
+    const enabled = getIsTinyAsrEnabled();
+    if (IS_AIR_APP ? enabled !== wasTinyAsrEnabled : Boolean(wasTinyAsrEnabled) !== Boolean(enabled)) {
+      void prepareTinyAsr().catch(() => undefined);
+    }
 
     const {
       isLimited,
@@ -508,7 +550,9 @@ export async function tryUpdateConfig() {
       allowedOnOffRampCurrencies,
       restrictedFeatures,
       perpsRegionAccess,
+      futuresFootnote,
       isTransportEnabled,
+      enabledFeatures,
     } = config;
 
     const isFuturesEnabled = getIsFuturesAvailable();
@@ -523,6 +567,7 @@ export async function tryUpdateConfig() {
       type: 'updateConfig',
       isFuturesEnabled,
       perpsRegionAccess,
+      futuresFootnote,
       isAddonEnabled,
       isLimited,
       isSwapAndOnRampLimited,
@@ -539,6 +584,7 @@ export async function tryUpdateConfig() {
       agentSupportEntryPoints: resolveAgentSupportEntryPoints(config),
       allowedOnOffRampCurrencies,
       restrictedFeatures,
+      enabledFeatures,
       // A backend that predates the transport sends no field, and its clients read the chains
       isTransportEnabled: isTransportEnabled === true,
       ...getApiAddon()?.getConfigFields?.(isAddonEnabled),
@@ -549,7 +595,7 @@ export async function tryUpdateConfig() {
       const reconciliation = lifecycle.reconcileAgentV2ProtocolVersion(agentProtocolVersion);
       updateConfig.agentProtocolVersion = lifecycle.resolveAgentV2ProtocolVersionForRouting(agentProtocolVersion);
       void reconciliation.then(() => {
-        if (generation !== configUpdateGeneration) return;
+        if (generation !== appliedConfigGeneration) return;
 
         const reconciledVersion = lifecycle.resolveAgentV2ProtocolVersionForRouting(agentProtocolVersion);
         if (reconciledVersion === updateConfig.agentProtocolVersion) return;
@@ -568,6 +614,8 @@ export async function tryUpdateConfig() {
         type: 'incorrectTime',
       });
     }
+
+    if (IS_AIR_APP && enabled !== undefined) await saveAirDictationMode(enabled);
   } catch (err) {
     logDebugError('tryUpdateConfig', err);
   }
@@ -662,6 +710,8 @@ function stopActivePolling() {
   stopActiveAccountPolling = undefined;
   activeAccountConfigPolling = undefined;
   activeForeignStakingPolling = undefined;
+  // The window was set for the account whose polling stops: the next one starts from the default until its config comes
+  mintStartPollJitterMs = MINT_START_POLL_JITTER_MS;
 }
 
 function setupActivePolling(
@@ -672,6 +722,7 @@ function setupActivePolling(
 ) {
   activeAccountTimestamps = { ...newestActivityTimestamps };
   const accountChains = getOrderedAccountChains(account.byChain);
+  followDepositReceipts(accountId, account);
   let isStopped = false;
   let serverInfoBanners: ApiInfoBannerPromotion[] = [];
   let foreignPromotion = foreignPromotionsByAccount.get(accountId);
@@ -805,6 +856,17 @@ export function addPollingAccount(accountId: string, account: ApiAccountAny) {
   void inactiveAccountPolling?.addAccount(accountId, account);
 }
 
+/** Call it every time a chain is added to an account */
+export async function restartPollingAccount(accountId: string, account: ApiAccountAny) {
+  if (accountId === activePollingAccountId) {
+    await setActivePollingAccount(accountId, activeAccountTimestamps);
+    return;
+  }
+
+  await inactiveAccountPolling?.removeAccount(accountId);
+  addPollingAccount(accountId, account);
+}
+
 /** Call it every time an account is removed (except for cases in the other remove...account functions) */
 export async function removePollingAccount(accountId: string) {
   await inactiveAccountPolling.removeAccount(accountId);
@@ -846,6 +908,131 @@ function canPollAccountConfig(account: ApiAccountAny) {
  */
 export function pollAccountConfig() {
   return activeAccountConfigPolling?.poll();
+}
+
+function getCardSyncFactory(account: ApiAccountAny) {
+  return getOrderedAccountChains(account.byChain).map((chain) => chains[chain]?.createCardSync).find(Boolean);
+}
+
+const cardSyncLookups = createTaskQueue();
+
+/** Only the active account has an ownership refresh and an expiry timer. */
+export function getWalletCardEffects(accountId: string) {
+  if (accountId !== activePollingAccountId) return [];
+  return activeAccountConfigPolling?.cardSync?.getEffects() ?? [];
+}
+
+/** Call once on entering Home. Renders, price updates and config refreshes are not visits. */
+export function recordWalletCardHomeVisit(accountId: string): ApiWalletCardVisit {
+  if (accountId !== activePollingAccountId) return {};
+  return activeAccountConfigPolling?.cardSync?.recordHomeVisit() ?? {};
+}
+
+/** Customize Wallet can edit another wallet without activating it */
+export async function changeWalletCard(accountId: string, change: ApiWalletCardChange) {
+  // A refresh or automatic receipt waits its turn without cancelling a mint waiting for its issuer.
+  const isAutomatic = change.action === 'refresh' || change.action === 'receive';
+  const endEdit = isAutomatic ? undefined : startCardEdit(accountId);
+  let cardSync: ReturnType<NonNullable<ReturnType<typeof getCardSyncFactory>>> | undefined;
+
+  try {
+    // One at a time, so the edits reach their session in the order the user made them
+    cardSync = await cardSyncLookups.run(async () => {
+      const account = await fetchMaybeStoredAccount(accountId);
+      return account && getCardSyncFactory(account)?.(accountId, account, onUpdate);
+    });
+    return cardSync?.authToken ? await cardSync.change(change) : false;
+  } finally {
+    // The session is still open here, so it can report the result of the edit
+    endEdit?.();
+    cardSync?.stop();
+  }
+}
+
+export async function refreshMintCards(accountId: string, isGasless = false) {
+  const polling = activeAccountConfigPolling;
+  if (!polling || accountId !== activePollingAccountId) return undefined;
+
+  const config = await Promise.race([polling.pollForResult(), polling.stopped]);
+  if (!config || polling !== activeAccountConfigPolling) return undefined;
+  if (isGasless && config.isMintGaslessEnabled !== true) return undefined;
+  return config.cardsInfo;
+}
+
+/**
+ * Polls the active account config, as `pollAccountConfig` does, after a random delay of up to the window the backend
+ * sets in the account config (`MINT_START_POLL_JITTER_MS` if it sets none). The clients whose mint countdown ends at
+ * the same instant thus don't all ask at once. While the poll fails or the sale still looks closed, it polls again
+ * with a growing delay, a few times at most; the scheduled poll goes on after that. A call while these polls run for
+ * the active account joins them. They stop when the active account changes or its polling stops.
+ */
+export function pollAccountConfigAtMintStart() {
+  // Polls for an account that is no longer active end without polling again, so a call for the new one starts anew
+  if (mintStartPolling && mintStartPolling.polling === activeAccountConfigPolling) return mintStartPolling.promise;
+
+  const run = {
+    polling: activeAccountConfigPolling,
+    promise: pollAccountConfigUntilMintStart(activeAccountConfigPolling).finally(() => {
+      if (mintStartPolling === run) mintStartPolling = undefined;
+    }),
+  };
+  mintStartPolling = run;
+  return run.promise;
+}
+
+async function pollAccountConfigUntilMintStart(polling: ReturnType<typeof setupAccountConfigPolling> | undefined) {
+  if (!polling) return;
+
+  // Ends early when the polling stops, so the stopped polls don't wait out their delays
+  const pauseUnlessStopped = (ms: number) => Promise.race([pause(ms), polling.stopped]);
+
+  await pauseUnlessStopped(Math.random() * mintStartPollJitterMs);
+
+  for (let attempt = 1; polling === activeAccountConfigPolling; attempt++) {
+    const accountConfig = await polling.pollForResult();
+    if (accountConfig && !isAnyMintCountdownAtZero(accountConfig.cardsInfo, Date.now())) return;
+    if (attempt >= MINT_START_POLL_MAX_ATTEMPTS) return;
+
+    // A random factor of 0.5 to 1.5 keeps the retries of the clients that failed together apart, and a random part of
+    // the jitter window spreads them as widely as the first polls, which a failure of the backend at the start hits
+    const backoff = Math.min(MINT_START_RETRY_BASE_DELAY * 2 ** (attempt - 1), MINT_START_RETRY_MAX_DELAY);
+    await pauseUnlessStopped(backoff * (0.5 + Math.random()) + Math.random() * mintStartPollJitterMs);
+  }
+}
+
+/**
+ * Whether a tier of the config still shows a countdown that has reached zero, so the sale looks closed to the user.
+ * The apps show a countdown for a tier with nothing left to mint and a valid `startsAt` (see `getMintStartsAt`): a tier
+ * with cards left is on sale, and a sold-out tier without `startsAt` or with a later one has no start to wait for here.
+ * The backend sends `startsAt` only until the start, so a tier at zero is one whose start has come but which the
+ * backend has not opened yet: any such tier, not only the one whose start the caller saw, is worth polling again for.
+ */
+function isAnyMintCountdownAtZero(cardsInfo: ApiCardsInfo | undefined, now: number) {
+  if (!cardsInfo || typeof cardsInfo !== 'object') return false;
+
+  return Object.values(cardsInfo).some((cardInfo: ApiCardInfo | undefined) => {
+    if (!cardInfo || typeof cardInfo !== 'object') return false;
+
+    const { notMinted, startsAt } = cardInfo;
+    if (notMinted !== 0 || typeof startsAt !== 'string') return false;
+
+    const startsAtTime = Date.parse(startsAt);
+    return !Number.isNaN(startsAtTime) && startsAtTime <= now;
+  });
+}
+
+/** The window the backend sets, if it is a whole number of milliseconds within the allowed range */
+function parseMintStartPollJitterMs(value: unknown) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MINT_START_POLL_JITTER_MAX_MS
+    ? value
+    : MINT_START_POLL_JITTER_MS;
+}
+
+function parseAccountConfigPeriod(value: unknown) {
+  return typeof value === 'number' && Number.isInteger(value)
+    && value >= ACCOUNT_CONFIG_MIN_INTERVAL && value <= ACCOUNT_CONFIG_INTERVAL.focused
+    ? { ...ACCOUNT_CONFIG_INTERVAL, focused: value }
+    : ACCOUNT_CONFIG_INTERVAL;
 }
 
 export function pollForeignStakingPromotion() {
@@ -967,35 +1154,101 @@ function buildAccountConfigBody(account: ApiAccountAny) {
   return { type: account.type, byChain };
 }
 
+function canReturnTestCards(accountId: string, account: ApiAccountAny, config: ApiAccountConfig['testCardReturns']) {
+  return config && account.type !== 'view' && parseAccountId(accountId).network === 'mainnet'
+    && typeof config.ownerAddress === 'string' && /^UQ[\w-]{46}$/.test(config.ownerAddress)
+    && config.ownerAddress === account.byChain.ton?.address
+    && Number.isSafeInteger(config.expiresAt) && config.expiresAt > Date.now()
+    && Array.isArray(config.nftAddresses) && config.nftAddresses.length > 0
+    && config.nftAddresses.every((address) => typeof address === 'string' && /^EQ[\w-]{46}$/.test(address));
+}
+
 function setupAccountConfigPolling(
   accountId: string,
   account: ApiAccountAny,
   onInfoBanners: (infoBanners: ApiInfoBannerPromotion[] | undefined) => void,
 ) {
-  let lastResult: ApiUpdateAccountConfig['accountConfig'] | undefined;
+  type AccountConfig = ApiUpdateAccountConfig['accountConfig'];
+
+  let lastResult: AccountConfig | undefined;
+  let isStopped = false;
+  let period = ACCOUNT_CONFIG_INTERVAL;
+  let resultListeners: ((accountConfig: AccountConfig | undefined) => void)[] = [];
+  const stopped = new Deferred<void>();
+
+  const cardWatcher = getCardSyncFactory(account)?.(accountId, account, onUpdate, pollForResult);
+  const cardSync = cardWatcher?.authToken ? cardWatcher : undefined;
 
   // Built field by field: the stored record also carries secrets (the legacy encrypted mnemonic, `authToken`),
   // and the endpoint reads only the account type and the chain addresses.
-  const accountConfigBody = buildAccountConfigBody(account);
+  const accountConfigBody = {
+    ...buildAccountConfigBody(account),
+    ...(cardSync && { supportsCardSync: true, supportsCardWatch: true }),
+    supportsGramCardMint: supportsGramCardMint(parseAccountId(accountId).network),
+  };
 
-  return pollingLoop({
-    period: ACCOUNT_CONFIG_INTERVAL,
+  function shouldRefreshMint() {
+    return Boolean(lastResult?.cardMintWave
+      || (lastResult?.cardsInfo && period.focused < ACCOUNT_CONFIG_INTERVAL.focused));
+  }
+
+  function clearTestCardReturns() {
+    if (!lastResult?.testCardReturns) return;
+    lastResult = omit(lastResult, ['testCardReturns']);
+    onUpdate({ type: 'updateAccountConfig', accountId, accountConfig: lastResult });
+  }
+
+  function notifyResultListeners(listeners: typeof resultListeners, accountConfig: AccountConfig | undefined) {
+    for (const listener of listeners) listener(accountConfig);
+  }
+
+  const polling = pollingLoop({
+    period: () => period,
     async poll() {
+      // Only the listeners that came before this poll started get its result: a poll in flight may carry older data
+      const listeners = resultListeners;
+      resultListeners = [];
+      let result: AccountConfig | undefined;
+
       try {
-        const langCode = await storage.getItem('langCode');
-        const response = await callBackendPost<ApiAccountConfig>('/account-config', {
+        const body = {
           ...accountConfigBody,
-          langCode,
-        });
-        const { infoBanners, ...accountConfig } = response;
-        const serverInfoBanners = Array.isArray(infoBanners) ? infoBanners.filter((banner) => (
-          banner?.kind === 'infoBanner'
-          && typeof banner.infoBanner === 'object'
-          && typeof banner.infoBanner?.title === 'string'
-          && typeof banner.infoBanner.description === 'string'
-          && typeof banner.infoBanner.actionButton?.title === 'string'
-          && banner.infoBanner.actionButton.onClickAction === 'openEarn'
-        )) : [];
+          supportsHomeBanners: !IS_GRAMWALLET,
+          ...getAccountConfigPreferences(),
+        };
+        const response: ApiAccountConfig & { equippedCard?: unknown } = cardSync
+          ? await callBackendPost('/account-config', body, { authToken: cardSync.authToken })
+          : await callBackendPost('/account-config', body);
+        const {
+          equippedCard,
+          infoBanners,
+          mintStartPollJitterMs: newMintStartPollJitterMs,
+          accountConfigPollIntervalMs,
+          ...accountConfig
+        } = response;
+        if (isStopped) {
+          notifyResultListeners(listeners, undefined);
+          return;
+        }
+
+        void cardSync?.receive(equippedCard);
+        if (!canReturnTestCards(accountId, account, accountConfig.testCardReturns)) {
+          delete accountConfig.testCardReturns;
+        }
+        const { cardMintWave, cardsInfo } = accountConfig;
+        if (cardsInfo && cardMintWave && cardMintWave.current < cardMintWave.total) {
+          accountConfig.cardsInfo = mapValues(cardsInfo, (tier) => (
+            tier?.notMinted === 0 && !tier.startsAt ? { ...tier, isAwaitingWave: true } : tier
+          )) as ApiCardsInfo;
+        }
+        mintStartPollJitterMs = parseMintStartPollJitterMs(newMintStartPollJitterMs);
+        period = parseAccountConfigPeriod(accountConfigPollIntervalMs);
+        const environment = getEnvironment();
+        const canOpenStore = IS_AIR_APP && Boolean(environment?.isIosApp || environment?.isAndroidApp);
+        const canOpenMint = account.type !== 'view' && hasMintCardTiers(cardsInfo);
+        const serverInfoBanners = Array.isArray(infoBanners)
+          ? infoBanners.filter((banner) => isSupportedHomeBanner(banner, canOpenStore, canOpenMint))
+          : [];
 
         if (!areDeepEqual(accountConfig, lastResult)) {
           lastResult = accountConfig;
@@ -1006,27 +1259,79 @@ function setupAccountConfigPolling(
           });
         }
         onInfoBanners(serverInfoBanners);
+        result = accountConfig;
       } catch (err) {
         logDebugError('setupBackendAccountPolling', err);
+        if (!isStopped) clearTestCardReturns();
         onInfoBanners(undefined);
+        // A transient failure must not hide a mint price change for the default five minutes.
+        if (!shouldRefreshMint()) period = ACCOUNT_CONFIG_INTERVAL;
       }
+
+      notifyResultListeners(listeners, result);
     },
   });
+
+  const unsubscribeResume = onAppResume(() => {
+    if (cardSync || shouldRefreshMint()) polling.poll();
+  });
+
+  function pollForResult() {
+    return new Promise<AccountConfig | undefined>((resolve) => {
+      resultListeners.push(resolve);
+      void stopped.promise.then(() => resolve(undefined));
+      polling.poll();
+    });
+  }
+
+  return {
+    ...polling,
+    cardSync,
+    /** Resolves when the polling stops */
+    stopped: stopped.promise,
+    /**
+     * Polls as `poll` does: right away, or after the poll in flight. Resolves with the config of the first poll that
+     * starts after this call, or with `undefined` if that poll fails or the polling stops first.
+     */
+    pollForResult,
+    stop() {
+      isStopped = true;
+      cardWatcher?.stop();
+      unsubscribeResume();
+      polling.stop();
+      resultListeners = [];
+      stopped.resolve();
+      clearTestCardReturns();
+    },
+  };
 }
 
 function setupMfaPolling(accountId: string) {
   let reportedMfa: ApiMfa | false | undefined;
+  let reportedExtensionState: ApiTonExtensionState | undefined;
+  const controller = new AbortController();
 
-  return pollingLoop({
+  const polling = pollingLoop({
     period: MFA_INTERVAL,
     async poll() {
       try {
-        reportedMfa = await requireMfaMethods().refreshMfaStateAndNotify(accountId, reportedMfa);
+        const reported = await requireMfaMethods().refreshMfaStateAndNotify(
+          accountId, reportedMfa, reportedExtensionState, controller.signal,
+        );
+        reportedMfa = reported.mfa;
+        reportedExtensionState = reported.extensionState;
       } catch (err) {
-        logDebugError('setupMfaPolling', err);
+        if (!controller.signal.aborted) logDebugError('setupMfaPolling', err);
       }
     },
   });
+  return {
+    ...polling,
+    stop() {
+      controller.abort();
+      polling.stop();
+    },
+  };
 }
 
 /**

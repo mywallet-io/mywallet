@@ -32,6 +32,11 @@ export type ApiMfaRecoveryState = {
   isStartedHere?: boolean;
 };
 
+export type ApiTonExtensionState = {
+  hasUnknownExtension: boolean;
+  isSignatureAllowed: boolean;
+};
+
 export type ApiTonWallet = ApiBaseWallet & {
   /** Missing when the address holds a contract this app cannot name, which is possible for a view wallet */
   version?: ApiTonWalletVersion;
@@ -90,6 +95,8 @@ type ApiBaseAccount = {
 /** Also accounts based on a private key */
 export type ApiBip39Account = ApiBaseAccount & {
   type: 'bip39';
+  /** Set once a read of the secret finds a private key, as one imported before migration 21 carries a derivation */
+  isPrivateKeyBased?: true;
 };
 
 export type ApiTonAccount = ApiBaseAccount & {

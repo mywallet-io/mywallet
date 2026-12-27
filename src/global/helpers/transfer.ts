@@ -1,11 +1,12 @@
-import type { ApiAnyDisplayError } from '../../api/types';
+import type { ApiAnyDisplayError, ApiNft } from '../../api/types';
 import type { GlobalState } from '../types';
 
+import { TEST_CARD_RESERVE_ADDRESS } from '../../config';
 import { getDoesUsePinPad } from '../../util/biometrics';
 import { vibrateOnError, vibrateOnSuccess } from '../../util/haptics';
 import { getActions, getGlobal, setGlobal } from '../index';
-import { clearIsPinAccepted, setIsPinAccepted } from '../reducers';
-import { selectIsHardwareAccount } from '../selectors';
+import { clearCurrentTransfer, clearIsPinAccepted, setIsPinAccepted } from '../reducers';
+import { selectCurrentAccountNftByAddress, selectIsHardwareAccount, selectTestCardReturnExpiry } from '../selectors';
 import { errorCodeToMessage, isInlineError } from './errors';
 
 export type FormUpdate<State> = {
@@ -17,6 +18,27 @@ export type FormUpdate<State> = {
 export type FormReducer<State> = (global: GlobalState, update: FormUpdate<State>) => GlobalState;
 
 export type ErrorTransferResult = { error: ApiAnyDisplayError | string } | undefined;
+
+export function isSameNftSelection(currentNfts: ApiNft[], requestedNfts: ApiNft[]) {
+  return currentNfts.length === requestedNfts.length && currentNfts.every((nft, i) => (
+    nft.address === requestedNfts[i].address && nft.chain === requestedNfts[i].chain
+  ));
+}
+
+export function cancelInvalidTestCardReturn(global: GlobalState, actions: ReturnType<typeof getActions>) {
+  const { testCardReturnAddress, nfts, toAddress, resolvedAddress, isNftBurn } = global.currentTransfer;
+  if (testCardReturnAddress === undefined) return false;
+
+  const card = selectCurrentAccountNftByAddress(global, testCardReturnAddress);
+  if (card && selectTestCardReturnExpiry(global, card)
+    && nfts && isSameNftSelection(nfts, [card])
+    && toAddress === TEST_CARD_RESERVE_ADDRESS && resolvedAddress === TEST_CARD_RESERVE_ADDRESS
+    && !isNftBurn) return false;
+
+  setGlobal(clearCurrentTransfer(global));
+  actions.showError({ error: 'This action is no longer available.' });
+  return true;
+}
 
 /** Returns `false` if there is a problem preventing the further progress, which has been shown to the user */
 export function prepareTransfer<State>(

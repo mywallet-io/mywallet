@@ -22,6 +22,7 @@ export type WalletVersion = 'wallet v1 r1' | 'wallet v1 r2' | 'wallet v1 r3' | '
   | 'wallet v3 r1' | 'wallet v3 r2' | 'wallet v4 r2' | 'wallet v5 r1';
 
 type CommonWalletState = {
+  pq_keys_published?: boolean;
   address: string;
   balance: string;
   last_transaction_hash: string;
@@ -82,6 +83,7 @@ type BaseAction = {
 
 export type AnyAction = TonTransferAction
   | CallContractAction
+  | CreatePqKeysAction
   | ContractDeployAction
   | JettonMintAction
   | JettonTransferAction
@@ -159,7 +161,7 @@ export type NftTransfersResponse = {
 export type StakingProvider = 'tonstakers' | 'nominators' | (string & {});
 export type DexId = 'stonfi' | 'stonfi_v2' | 'dedust';
 export type MarketplaceId = 'fragment' | 'getgems';
-export type AnyTokenMetadata = NftCollectionMetadata | NftItemMetadata | JettonMasterMetadata;
+export type AnyTokenMetadata = NftCollectionMetadata | NftItemMetadata | JettonMasterMetadata | JettonWalletMetadata;
 
 export type TonTransferAction = BaseAction & {
   type: 'ton_transfer';
@@ -208,6 +210,10 @@ export type NftTransferAction = BaseAction & {
     price: string | null;
     marketplace: MarketplaceId | null;
     payout_amount: string | null;
+    /** Where the sale paid its price out to, which is not always the old owner */
+    payout_address?: string | null;
+    royalty_amount?: string | null;
+    royalty_address?: string | null;
   };
 };
 
@@ -218,6 +224,18 @@ export type CallContractAction = BaseAction & {
     source: string;
     destination: string;
     value: string;
+  };
+};
+
+export type CreatePqKeysAction = BaseAction & {
+  type: 'create_pq_keys';
+  details: {
+    wallet: string | null;
+    value: string;
+    version: number;
+    network_global_id: number;
+    ml_dsa_44_hash: string;
+    slh_dsa_sha2_192s_hash: string;
   };
 };
 
@@ -317,6 +335,7 @@ export type NftPutOnAuctionAction = BaseAction & {
     royalty_fee_base: string | null;
     max_bid: string | null;
     min_bid: string | null;
+    /** The beneficiary of a Teleitem auction, who gets its proceeds. A GetGems auction names its fee address here */
     marketplace_fee_address: string | null;
     royalty_address: string | null;
     marketplace: MarketplaceId | null;
@@ -515,6 +534,14 @@ export type JettonMasterMetadata = {
   };
 };
 
+export type JettonWalletMetadata = {
+  type: 'jetton_wallets';
+  extra?: BaseExtra & {
+    /** Raw address of the wallet that the tokens belong to */
+    owner?: string;
+  };
+};
+
 export type Trace = {
   trace_id: string;
   external_hash: string;
@@ -664,7 +691,7 @@ export type SubscribeSocketMessage = BaseSocketMessage & {
   include_metadata?: boolean;
   action_types?: string[];
   /** @default ['latest'] */
-  supported_action_types?: ('v1' | 'v2' | 'latest')[];
+  supported_action_types?: ('v1' | 'v2' | 'latest' | AnyAction['type'])[];
 };
 
 export type UnsubscribeSocketMessage = BaseSocketMessage & {

@@ -17,6 +17,9 @@ import { unique } from '../iteratees';
 import { getIsTransactionWithPoisoning } from '../poisoningHash';
 import { getSwapType } from '../swap/getSwapType';
 import { getChainByTokenId } from '../tokens';
+import { getIsActivityPending, getIsActivityPendingForUser, getIsBackendPerpsId, getIsBackendSwapId } from './status';
+
+export { getIsActivityPending, getIsActivityPendingForUser, getIsBackendPerpsId, getIsBackendSwapId };
 
 type UnusualTxType = 'backend-swap' | 'backend-perps' | 'local' | 'additional';
 
@@ -62,13 +65,6 @@ export const DNS_TRANSACTION_TYPES = new Set<ApiTransactionType | undefined>([
   'dnsChangeAddress', 'dnsChangeSite', 'dnsChangeStorage', 'dnsChangeSubdomains', 'dnsDelete', 'dnsRenew',
 ]);
 
-/**
- * Both 'pendingTrusted' and 'pending' mean the activity is awaiting confirmation by the blockchain.
- * - 'pendingTrusted' — awaiting confirmation and trusted (initiated by our app).
- * - 'pending' — awaiting confirmation from an external/unauthenticated source.
- */
-const PENDING_STATUSES = new Set(['pending', 'pendingTrusted']);
-
 const SWAP_CEX_PENDING_STATUSES = new Set(['new', 'waiting', 'confirming', 'exchanging', 'sending', 'hold']);
 const SWAP_CEX_ERROR_STATUSES = new Set(['failed', 'expired', 'refunded', 'overdue']);
 const SWAP_ONCHAIN_ERROR_STATUSES = new Set(['expired', 'failed']);
@@ -95,17 +91,8 @@ export function getIsTxIdLocal(txId: string) {
   return txId.endsWith(':local');
 }
 
-export function getIsBackendSwapId(id: string) {
-  return id.endsWith(':backend-swap');
-}
-
 export function buildBackendSwapId(backendId: string) {
   return buildTxId(backendId, undefined, 'backend-swap');
-}
-
-/** A perps row the backend built from its journal (`<journalId>::backend-perps`) */
-export function getIsBackendPerpsId(id: string) {
-  return id.endsWith(':backend-perps');
 }
 
 export function buildBackendPerpsId(journalId: string) {
@@ -224,7 +211,10 @@ export function getIsActivitySuitableForFetchingTimestamp(activity: ApiActivity 
     && !getIsTxIdLocal(activity.id)
     && !getIsBackendSwapId(activity.id)
     && !getIsBackendPerpsId(activity.id)
-    && !getIsActivityPending(activity);
+    && !getIsActivityPending(activity)
+    // A confirmed transfer whose Futures deposit still waits stays in the list beyond the page, so its time is not
+    // where the history continues
+    && !getPendingBalanceDeposit(activity);
 }
 
 /**
@@ -264,7 +254,7 @@ export function getActivityContinuationTimestamp<T>(
 }
 
 export function getTransactionTitle(
-  { type: transactionType, isIncoming, nft }: ApiTransaction,
+  { type: transactionType, isIncoming, nft, reserveKeyRegistration }: ApiTransaction,
   tense: 'past' | 'present' | 'future',
   translate: LangFn,
   isFuturesEnabled = false,
@@ -272,6 +262,7 @@ export function getTransactionTitle(
   transferLabel?: UiAddonTransferLabel,
 ) {
   if (transferLabel) return translate(transferLabel.title);
+  if (reserveKeyRegistration) return translate('Quantum Readiness');
 
   const tenseIndex = tense === 'past' ? 0 : tense === 'present' ? 1 : 2;
   let titles: TranslationTenses;
@@ -343,13 +334,14 @@ export function shouldShowTransactionComment(transaction: ApiTransaction) {
     && !isScamTransaction(transaction);
 }
 
-export function getTransactionAmountDisplayMode({ type, amount, nft }: ApiTransaction) {
+export function getTransactionAmountDisplayMode({ type, amount, nft, reserveKeyRegistration }: ApiTransaction) {
   if (type === 'approval') {
     return 'approval';
   }
 
   const isPlainTransfer = type === undefined && !nft;
-  if (!amount && !isPlainTransfer) {
+  // The record travels in a transfer of the wallet to itself, which moves no money
+  if ((!amount && !isPlainTransfer) || reserveKeyRegistration) {
     return 'hide';
   }
   return type === 'stake' || type === 'unstake'
@@ -366,6 +358,7 @@ export function shouldShowTransactionAddress(transaction: ApiTransactionActivity
   }
 
   const shouldHide = isOurStakingTransaction(transaction)
+    || Boolean(transaction.reserveKeyRegistration)
     || type === 'burn'
     || (!isIncoming && nft && toAddress === nft.address)
     || (isIncoming && type === 'excess' && fromAddress === BURN_ADDRESS);
@@ -392,19 +385,10 @@ export function getIsActivityWithHash(activity: ApiTransactionActivity) {
   return !getIsTxIdLocal(activity.id) || !(activity.extra?.withW5Gasless || activity.extra?.isHashPending);
 }
 
-export function getIsActivityPending(activity: ApiActivity) {
-  // "Pending" is a blockchain term. The activities originated by our backend are never considered pending in this sense.
-  return PENDING_STATUSES.has(activity.status)
-    && !getIsBackendSwapId(activity.id)
-    && !getIsBackendPerpsId(activity.id);
-}
-
-/**
- * Whether the user is still waiting for the activity. A Futures deposit paid through NEAR Intents is waited for
- * after the chain has confirmed its transfer, until the exchange credits the Futures balance or gives it up.
- */
-export function getIsActivityPendingForUser(activity: ApiActivity) {
-  return PENDING_STATUSES.has(activity.status) || activity.extra?.perpsDeposit?.status === 'pending';
+export function getPendingBalanceDeposit(activity: ApiActivity) {
+  const deposit = activity.extra?.perpsDeposit;
+  return activity.kind === 'transaction' && deposit?.status === 'pending' && !deposit.backendSwapId
+    ? deposit : undefined;
 }
 
 export function getIsSwapPendingForUser(activity: ApiSwapActivity) {

@@ -10,9 +10,11 @@
   min-height: 5.625rem;
   padding-block: 1rem 0.875rem;
   padding-inline: 1rem 0.875rem;
-  border-radius: 1.5rem;
+  border-radius: var(--border-radius-block);
 
   background-color: var(--color-background-first);
+
+  corner-shape: squircle;
 
   @include mixins.transition(background-color 150ms);
 }
@@ -36,6 +38,7 @@
   font-weight: 600;
   line-height: 1.25rem;
   color: var(--color-black);
+  overflow-wrap: anywhere;
 
   @include mixins.respond-above(xs) {
     font-size: 0.9375rem;
@@ -67,7 +70,8 @@
 
   float: right;
 
-  height: 1.75rem;
+  max-width: calc(100% - 0.625rem);
+  min-height: 1.75rem;
   margin-top: 0.5rem;
   margin-inline-start: 0.625rem;
   padding: 0 0.625rem;
@@ -77,6 +81,8 @@
   font-weight: 700;
   line-height: 0.875rem;
   color: var(--color-accent);
+  overflow-wrap: anywhere;
+  white-space: normal;
 
   background-color: var(--color-activity-blue-background);
 

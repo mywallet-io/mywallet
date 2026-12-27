@@ -25,16 +25,17 @@ data class SettingsItem(
         CONNECTED_APPS,
         LANGUAGE,
         SECURITY,
+        QUANTUM_PROTECTION,
         MFA,
         SUBWALLETS,
         WALLET_VERSIONS,
         ASK_A_QUESTION,
         HELP_CENTER,
-        MW_FEATURES,
+        APP_FEATURES,
         USE_RESPONSIBILITY,
-        MW_CARDS_NFT,
+        MYWALLET_CARDS_NFT,
         INSTALL_ON_DESKTOP,
-        ABOUT_MW,
+        ABOUT_APP,
         SWITCH_TO_LEGACY,
         NONE;
 
@@ -50,16 +51,17 @@ data class SettingsItem(
                 CONNECTED_APPS -> R.id.settings_item_connected_apps
                 LANGUAGE -> R.id.settings_item_language
                 SECURITY -> R.id.settings_item_security
+                QUANTUM_PROTECTION -> R.id.settings_item_quantum_protection
                 MFA -> R.id.settings_item_mfa
                 SUBWALLETS -> R.id.settings_item_subwallets
                 WALLET_VERSIONS -> R.id.settings_item_wallet_versions
                 ASK_A_QUESTION -> R.id.settings_item_ask_a_question
                 HELP_CENTER -> R.id.settings_item_help_center
-                MW_FEATURES -> R.id.settings_item_mw_features
+                APP_FEATURES -> R.id.settings_item_app_features
                 USE_RESPONSIBILITY -> R.id.settings_item_use_responsibility
-                MW_CARDS_NFT -> R.id.settings_item_mw_cards_nft
+                MYWALLET_CARDS_NFT -> R.id.settings_item_mywallet_cards_nft
                 INSTALL_ON_DESKTOP -> R.id.settings_item_install_on_desktop
-                ABOUT_MW -> R.id.settings_item_about_mw
+                ABOUT_APP -> R.id.settings_item_about_app
                 ACCOUNT, SWITCH_TO_LEGACY, NONE -> null
             }
     }

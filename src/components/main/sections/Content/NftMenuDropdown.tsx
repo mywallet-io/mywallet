@@ -7,9 +7,12 @@ import type { IAnchorPosition } from '../../../../global/types';
 import type { Layout } from '../../../../hooks/useMenuPosition';
 
 import {
+  selectCurrentAccountNftOnChain,
   selectCurrentAccountSettings,
   selectCurrentAccountState,
   selectIsCurrentAccountReadOnly,
+  selectIsFetchedNftOwnedByCurrentAccount,
+  selectTestCardReturnExpiry,
   selectTonDnsLinkedAddress,
 } from '../../../../global/selectors';
 
@@ -24,6 +27,8 @@ import styles from './NftMenu.module.scss';
 
 interface OwnProps {
   nft: ApiNft;
+  /** The NFT has just been fetched, so its state is newer than the list's */
+  isNftFetched?: boolean;
   isOpen: boolean;
   triggerRef: ElementRef<HTMLButtonElement>;
   isWidget?: boolean;
@@ -35,7 +40,9 @@ interface OwnProps {
 }
 
 interface StateProps {
+  ownedNft?: ApiNft;
   isViewMode: boolean;
+  testCardReturnExpiresAt?: number;
   isTestnet?: boolean;
   selectedExplorerId?: string;
   blacklistedNftAddresses?: string[];
@@ -49,13 +56,16 @@ const CONTEXT_MENU_VERTICAL_SHIFT_PX = 4;
 
 function NftMenuDropdown({
   nft,
+  isNftFetched,
   isOpen,
   triggerRef,
   isWidget,
   isContextMenuMode,
   dnsExpireInDays,
   menuAnchor,
+  ownedNft,
   isViewMode,
+  testCardReturnExpiresAt,
   isTestnet,
   selectedExplorerId,
   blacklistedNftAddresses,
@@ -80,8 +90,10 @@ function NftMenuDropdown({
   );
 
   const { menuItems, handleMenuItemSelect } = useNftMenu({
-    nft,
+    nft: isNftFetched ? nft : ownedNft ?? nft,
     isViewMode,
+    canManage: !isViewMode && Boolean(ownedNft),
+    testCardReturnExpiresAt,
     isWidget,
     dnsExpireInDays,
     linkedAddress,
@@ -129,17 +141,23 @@ function NftMenuDropdown({
   );
 }
 
-export default memo(withGlobal<OwnProps>((global, { nft }): StateProps => {
+export default memo(withGlobal<OwnProps>((global, { nft, isNftFetched }): StateProps => {
   const { blacklistedNftAddresses, whitelistedNftAddresses } = selectCurrentAccountState(global) || {};
   const { cardBackgroundNft, accentColorNft } = selectCurrentAccountSettings(global) || {};
   const linkedAddress = selectTonDnsLinkedAddress(global, nft);
+  // The list learns of a sale only on a full reload, and a fetched NFT already has its new owner
+  const isOwnedNow = !isNftFetched || selectIsFetchedNftOwnedByCurrentAccount(global, nft);
+  const canReturnTestCard = isOwnedNow && !(isNftFetched && nft.isOnSale);
 
   return {
+    // An activity or a link can show an NFT that has left the account, or was never in it
+    ownedNft: isOwnedNow ? selectCurrentAccountNftOnChain(global, nft.chain, nft.address) : undefined,
     blacklistedNftAddresses,
     whitelistedNftAddresses,
     cardBackgroundNft,
     accentColorNft,
     isViewMode: selectIsCurrentAccountReadOnly(global),
+    testCardReturnExpiresAt: canReturnTestCard ? selectTestCardReturnExpiry(global, nft) : undefined,
     isTestnet: global.settings.isTestnet,
     selectedExplorerId: global.settings.selectedExplorerIds?.[nft.chain],
     linkedAddress,

@@ -1,7 +1,20 @@
-import type { ApiChain, ApiNft } from '../../api/types';
+import type { ApiActivity, ApiChain, ApiNft, ApiTransactionActivity } from '../../api/types';
 import type { AccountState } from '../types';
 
-import { MW_CARDS_COLLECTION, TELEGRAM_GIFTS_SUPER_COLLECTION } from '../../config';
+import { MYWALLET_CARDS_COLLECTION, TELEGRAM_GIFTS_SUPER_COLLECTION } from '../../config';
+import { DNS_TRANSACTION_TYPES, getIsTxIdLocal } from '../../util/activities';
+
+export function isLaterNftTransfer(
+  activity: ApiActivity, previous: ApiTransactionActivity,
+): activity is ApiTransactionActivity {
+  return activity.kind === 'transaction'
+    && activity.nft !== undefined && activity.nft.address === previous.nft?.address
+    && activity.id !== previous.id && activity.timestamp >= previous.timestamp
+    && (activity.status === 'confirmed' || activity.status === 'completed')
+    && !getIsTxIdLocal(activity.id) && !activity.shouldHide
+    && !DNS_TRANSACTION_TYPES.has(activity.type)
+    && activity.type !== 'nftAuctionStart' && activity.type !== 'nftAuctionCancel';
+}
 
 // The receipt belongs to these exact in-memory data structures. Rehydrated or edited data needs a fresh restore.
 const appliedSnapshots = new WeakMap<Record<string, ApiNft>, { chain: ApiChain; order: string[]; version: string }>();
@@ -34,7 +47,7 @@ export function getCollectionKey(chain: ApiChain, address: string) {
   return `${chain}_${address}`;
 }
 
-export function pinMwCardsFirst(
+export function pinMyWalletCardsFirst(
   orderedAddresses: string[],
   byAddress: Record<string, ApiNft>,
 ): string[] {
@@ -42,7 +55,7 @@ export function pinMwCardsFirst(
   const rest: string[] = [];
   let isCardAfterOtherNft = false;
   for (const address of orderedAddresses) {
-    if (byAddress[address]?.collectionAddress === MW_CARDS_COLLECTION) {
+    if (byAddress[address]?.collectionAddress === MYWALLET_CARDS_COLLECTION) {
       isCardAfterOtherNft ||= rest.length > 0;
       cards.push(address);
     } else {

@@ -7,6 +7,8 @@ import WalletContext
 @Suite("Activity Store Account Snapshot")
 struct ActivityStoreAccountSnapshotTests {
     private let accountId = "0-mainnet"
+    /// The card mints of this test, kept apart from the app's and from other tests'
+    private let cardMintStorage = TemporaryUserDefaults()
 
     @Test("A pending activity the snapshot lacks is dropped, and the page becomes the pending list")
     func pendingActivitiesTheSnapshotLacksAreDropped() async throws {
@@ -29,6 +31,30 @@ struct ActivityStoreAccountSnapshotTests {
         #expect(result.idsMain == ["confirmed", "kept"])
         #expect(result.pendingActivityIds == ["ton": ["kept"]])
         #expect(result.isMainHistoryEndReached == true)
+    }
+
+    @Test("A restored Futures deposit waits for conversion across chain snapshots and keeps a refund")
+    func restoredDepositWaitsForConversion() async throws {
+        func deposit(_ outcome: String, status: String) throws -> ApiActivity {
+            try decode("""
+            {"kind":"transaction","id":"payment","timestamp":1000,"amount":"1000000000","fee":"0",
+             "fromAddress":"from","toAddress":"to","tokenId":"ton:native","isIncoming":false,"status":"\(status)",
+             "type":"perps_deposit","extra":{"perpsDeposit":{"swapId":"conversion","depositAddress":"to","status":"\(outcome)"}}}
+            """)
+        }
+        let pending = try deposit("pending", status: "completed")
+        let store = try await makeStore(makeState(history: [pending]))
+        let payment = try transfer("payment", timestamp: 1_000)
+        await store.addInitialAccountActivities(accountId: accountId, mainActivities: [payment], hasMore: false)
+        let restored = await store.getActivity(accountId: accountId, activityId: payment.id)
+        #expect(getIsActivityPendingForUser(try #require(restored)))
+
+        let refund = try deposit("refunded", status: "failed")
+        let patch = ApiActivitiesPatch(accountId: accountId, upsert: [refund], removeIds: [])
+        _ = await store.applyFetchedCexSwaps(accountId: accountId, result: .init(nonExistentIds: [], swaps: [], patch: patch))
+        await store.addInitialAccountActivities(accountId: accountId, mainActivities: [payment], hasMore: false)
+        let settled = await store.getActivity(accountId: accountId, activityId: payment.id)
+        #expect(settled == refund)
     }
 
     @Test("A settled activity a lagging page calls pending stays settled and survives the next page")
@@ -183,7 +209,7 @@ struct ActivityStoreAccountSnapshotTests {
     @Test("A card mint whose result the snapshot brings resolves")
     func cardMintResolvesWithTheSnapshot() async throws {
         let store = try await makeStore(try makeHeldHistory())
-        await store.markCardMintSubmitted(accountId: accountId, since: Date(timeIntervalSince1970: 3))
+        await store.markCardMintSubmitted(accountId: accountId, since: Date(timeIntervalSince1970: 3), priorOutcomeIds: [])
         #expect(store.isCardMinting(accountId: accountId))
         let refund = try decode("""
         {"kind":"transaction","id":"refund","timestamp":4000,
@@ -195,6 +221,95 @@ struct ActivityStoreAccountSnapshotTests {
         await store.handleInitialAccountActivities(update: .init(accountId: accountId, activities: page, hasMore: true))
 
         #expect(!store.isCardMinting(accountId: accountId))
+    }
+
+    @Test("A card mint resolves with a refund that came while the payment was sent, stamped before it")
+    func cardMintResolvesWithAResultThatCameWhileSending() async throws {
+        let earlierRefund = try decode("""
+        {"kind":"transaction","id":"earlier-refund","timestamp":1500,
+         "amount":"1000000000","fromAddress":"\(MINT_CARD_ADDRESS)","toAddress":"test","fee":"0",
+         "tokenId":"ton:native","isIncoming":true,"status":"completed","comment":"\(MINT_CARD_REFUND_COMMENT)"}
+        """)
+        let store = try await makeStore(makeState(history: [earlierRefund, transfer("old-2", timestamp: 1_000)]))
+        let priorOutcomeIds = await store.cardMintPriorOutcomeIds(accountId: accountId)
+        #expect(priorOutcomeIds == ["earlier-refund"])
+        // A device clock running ahead stamps the payment at 3 s, after the chain's stamp on the refund
+        let refund = try decode("""
+        {"kind":"transaction","id":"refund","timestamp":2500,
+         "amount":"1000000000","fromAddress":"\(MINT_CARD_ADDRESS)","toAddress":"test","fee":"0",
+         "tokenId":"ton:native","isIncoming":true,"status":"completed","comment":"\(MINT_CARD_REFUND_COMMENT)"}
+        """)
+        let page = try [refund, earlierRefund, transfer("old-2", timestamp: 1_000)]
+        await store.handleInitialAccountActivities(update: .init(accountId: accountId, activities: page, hasMore: true))
+
+        await store.markCardMintSubmitted(accountId: accountId, since: Date(timeIntervalSince1970: 3), priorOutcomeIds: priorOutcomeIds)
+
+        #expect(!store.isCardMinting(accountId: accountId))
+    }
+
+    @Test("A card mint resumed after a relaunch resolves with a result stored before the snapshot")
+    func resumedCardMintResolvesWithStoredResult() async throws {
+        let defaults = cardMintStorage.defaults
+        PendingCardMints(defaults: defaults).recordSubmission(accountId: accountId, since: Date(timeIntervalSince1970: 3))
+        let refund: ApiActivity = try decode("""
+        {"kind":"transaction","id":"refund","timestamp":4000,
+         "amount":"1000000000","fromAddress":"\(MINT_CARD_ADDRESS)","toAddress":"test","fee":"0",
+         "tokenId":"ton:native","isIncoming":true,"status":"completed","comment":"\(MINT_CARD_REFUND_COMMENT)"}
+        """)
+        let store = try await makeStore(
+            makeState(history: [refund, transfer("old-2", timestamp: 1_000)]),
+            pendingCardMints: PendingCardMints(defaults: defaults, now: { Date(timeIntervalSince1970: 60) })
+        )
+        #expect(store.isCardMinting(accountId: accountId))
+
+        // The snapshot reaches the stored history without carrying the refund again
+        let page = try [transfer("old-2", timestamp: 1_000)]
+        await store.handleInitialAccountActivities(update: .init(accountId: accountId, activities: page, hasMore: true))
+
+        #expect(!store.isCardMinting(accountId: accountId))
+        #expect(!PendingCardMints(defaults: defaults, now: { Date(timeIntervalSince1970: 60) }).isMinting(accountId: accountId))
+    }
+
+    @Test("A card mint resumed offline resolves with a refund the restored history holds")
+    func resumedCardMintResolvesOfflineWithRestoredResult() async throws {
+        let defaults = cardMintStorage.defaults
+        let earlierRefund = try refund(id: "earlier-refund", timestamp: 2_000)
+        // Recorded with the history of the time, which already held a refund of an earlier mint
+        PendingCardMints(defaults: defaults, now: { Date(timeIntervalSince1970: 3) })
+            .recordSubmission(accountId: accountId, since: Date(timeIntervalSince1970: 3), priorOutcomeIds: PendingCardMints.outcomeIds(in: [earlierRefund]))
+        let relaunched = { PendingCardMints(defaults: defaults, now: { Date(timeIntervalSince1970: 60) }) }
+
+        let withEarlierOnly = try await makeStore(makeState(history: [earlierRefund]), pendingCardMints: relaunched())
+        try await restoreAtLaunch(withEarlierOnly)
+        #expect(withEarlierOnly.isCardMinting(accountId: accountId))
+
+        let store = try await makeStore(
+            makeState(history: [refund(id: "refund", timestamp: 4_000), earlierRefund]),
+            pendingCardMints: relaunched()
+        )
+        try await restoreAtLaunch(store)
+        #expect(!store.isCardMinting(accountId: accountId))
+        #expect(!relaunched().isMinting(accountId: accountId))
+    }
+
+    /// The launch step that restores the NFTs after the activities, with NFTs of its own
+    @MainActor
+    private func restoreAtLaunch(_ store: _ActivityStore) async throws {
+        let cacheDirectory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: cacheDirectory) }
+        let nftStore = _NftStore(cacheUrl: cacheDirectory.appending(component: "nfts.json"))
+        defer { WalletCoreData.remove(observer: nftStore) }
+        let db = try DatabaseQueue()
+        try makeMigrator().migrate(db)
+        await WalletCoreData.restoreNfts(db: db, accountIds: [accountId], nftStore: nftStore, activityStore: store)
+    }
+
+    private func refund(id: String, timestamp: Int64) throws -> ApiActivity {
+        try decode("""
+        {"kind":"transaction","id":"\(id)","timestamp":\(timestamp),
+         "amount":"1000000000","fromAddress":"\(MINT_CARD_ADDRESS)","toAddress":"test","fee":"0",
+         "tokenId":"ton:native","isIncoming":true,"status":"completed","comment":"\(MINT_CARD_REFUND_COMMENT)"}
+        """)
     }
 
     @Test("A Futures row a snapshot brings once the transport is off goes, and the transfer it hid is listed")
@@ -248,12 +363,19 @@ struct ActivityStoreAccountSnapshotTests {
             perps("journal-2::local", timestamp: 1_400, status: "pending", direction: "withdraw"),
             transfer("sent::local", timestamp: 1_300, status: "pending"),
         ]
-        var held = try makeState(history: [transfer("old-1", timestamp: 1_000)])
-        for row in localRows {
-            held.byId?[row.id] = row
-        }
-        held.localActivityIds = localRows.map(\.id)
-        let store = try await makeStore(held, requests: requests)
+        let store = try await makeStore(
+            makeState(history: [transfer("old-1", timestamp: 1_000)]),
+            requests: requests,
+            reconcile: { accountId, _, confirmed, _, _, _ in
+                .init(confirmedActivities: confirmed, patch: .init(accountId: accountId, upsert: [], removeIds: []))
+            }
+        )
+        // The cache a launch reads keeps no local rows, so the running app adds them
+        await store.applyActivitiesPatch(
+            accountId: accountId,
+            patch: ApiActivitiesPatch(accountId: accountId, upsert: localRows, removeIds: []),
+            visibleChain: nil
+        )
         let page = try [transfer("new-1", timestamp: 2_000), transfer("old-1", timestamp: 1_000)]
 
         await store.handleInitialAccountActivities(update: .init(accountId: accountId, activities: page, hasMore: true))
@@ -417,7 +539,9 @@ struct ActivityStoreAccountSnapshotTests {
     private func makeStore(
         _ cached: _ActivityStore.AccountState,
         requests: HeldRefreshRequests = .init(),
-        isTransportEnabled: Bool = true
+        isTransportEnabled: Bool = true,
+        reconcile: @escaping _ActivityStore.ReconcileActivityUpdate = Api.reconcileActivityUpdate,
+        pendingCardMints: PendingCardMints? = nil
     ) async throws -> _ActivityStore {
         let db = try DatabaseQueue()
         try makeMigrator().migrate(db)
@@ -429,7 +553,10 @@ struct ActivityStoreAccountSnapshotTests {
             requestHeldActivitiesRefresh: { accountId, activities in
                 requests.add(.init(accountId: accountId, activityIds: activities.map(\.id)))
             },
-            isTransportEnabled: { isTransportEnabled }
+            isTransportEnabled: { isTransportEnabled },
+            reconcileActivityUpdate: reconcile,
+            // At a time close to the test activities
+            pendingCardMints: pendingCardMints ?? PendingCardMints(defaults: cardMintStorage.defaults, now: { Date(timeIntervalSince1970: 60) })
         )
         await store.use(db: db)
         return store

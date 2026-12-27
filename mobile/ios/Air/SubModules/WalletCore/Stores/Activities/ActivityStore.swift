@@ -87,10 +87,26 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
             pendingActivityIds = pendingIds
         }
 
+        /// A local intent is temporary. Its chain swaps must stand on their own when the intent drops out of
+        /// the cache or the SDK replaces it with the history row.
+        fileprivate var swapsHiddenByLocalIntents: [ApiActivity] {
+            let sourceIds = (localActivityIds ?? []).flatMap { byId?[$0]?.extra?.reconciliation?.hiddenSourceActionIds ?? [] }
+            return sourceIds.compactMap { id in
+                guard case .swap(var swap) = byId?[id], swap.shouldHide == true,
+                      swap.extra?.reconciliation?.reason == "local-intent" else { return nil }
+                swap.shouldHide = nil
+                swap.extra?.reconciliation = nil
+                return .swap(swap)
+            }
+        }
+
         func persistenceSnapshot() -> Self {
             var snapshot = self
-            let persistentById = byId?.filter { id, activity in
+            var persistentById = byId?.filter { id, activity in
                 !getIsIdLocal(id) && !getIsActivityPending(activity)
+            }
+            for swap in swapsHiddenByLocalIntents where persistentById?[swap.id] != nil {
+                persistentById?[swap.id] = swap
             }
             let persistentIds = Set(persistentById?.keys.map { $0 } ?? [])
             let persistentIdsByTokenId = idsByTokenId?.mapValues { ids in
@@ -121,7 +137,8 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
     
     private var byAccountId: [String: AccountState] = [:]
     private var initialMainHistoryProgressByAccountId: [String: InitialMainHistoryProgress] = [:]
-    nonisolated private let pendingCardMints = PendingCardMints()
+    private var replacedIdsByAccountId: [String: [String: String]] = [:]
+    nonisolated private let pendingCardMints: PendingCardMints
     
     private func withAccountState(_ accountId: String, updates: (inout AccountState) -> Void) {
         guard !removedAccountIds.contains(accountId) else {
@@ -162,6 +179,10 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
     private var isProcessingEvents = false
     
     private var notifiedIds: Set<String> = []
+    typealias ReconcileActivityUpdate = @Sendable (
+        String, [ApiActivity], [ApiActivity], [ApiActivity]?, [ApiActivity]?, ApiChain?
+    ) async throws -> ApiReconcileActivityUpdateResult
+    private let reconcileActivityUpdate: ReconcileActivityUpdate
     private let fetchPastActivities: @Sendable (String, Int, String?, Int64?) async throws -> ApiActivitySliceResult
     private let requestHeldActivitiesRefresh: @Sendable (String, [ApiActivity]) -> Void
     private let getIsTransportEnabled: @Sendable () -> Bool
@@ -178,9 +199,13 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
         requestHeldActivitiesRefresh: @escaping @Sendable (String, [ApiActivity]) -> Void = {
             _ActivityStore.refreshHeldActivitiesOnSdk(accountId: $0, activities: $1)
         },
-        isTransportEnabled: @escaping @Sendable () -> Bool = { ConfigStore.shared.isTransportEnabled }
+        isTransportEnabled: @escaping @Sendable () -> Bool = { ConfigStore.shared.isTransportEnabled },
+        reconcileActivityUpdate: @escaping ReconcileActivityUpdate = Api.reconcileActivityUpdate,
+        pendingCardMints: PendingCardMints = PendingCardMints()
     ) {
+        self.reconcileActivityUpdate = reconcileActivityUpdate
         self.fetchPastActivities = fetchPastActivities
+        self.pendingCardMints = pendingCardMints
         self.requestHeldActivitiesRefresh = requestHeldActivitiesRefresh
         self.getIsTransportEnabled = isTransportEnabled
         // event observer will be added after cache is loaded
@@ -209,7 +234,7 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
         switch event {
         case .initialActivities(let update):
             guard shouldHandleActivities(accountId: update.accountId) else { return }
-            handleInitialActivities(update: update)
+            await handleInitialActivities(update: update)
         case .initialAccountActivities(let update):
             guard shouldHandleActivities(accountId: update.accountId) else { return }
             await handleInitialAccountActivities(update: update)
@@ -303,10 +328,13 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
         return true
     }
     
-    private func handleInitialActivities(update: ApiUpdate.InitialActivities) {
+    private func handleInitialActivities(update: ApiUpdate.InitialActivities) async {
         log.info("handleInitialActivities \(update.accountId, .public) mainIds=\(update.mainActivities.count)")
         let previousState = getAccountState(update.accountId)
-        addInitialActivities(accountId: update.accountId, mainActivities: update.mainActivities, byTokenId: update.byTokenId)
+        let patch = await addInitialActivities(
+            accountId: update.accountId, mainActivities: update.mainActivities, byTokenId: update.byTokenId
+        )
+        guard shouldHandleActivities(accountId: update.accountId) else { return }
         let allActivities = update.mainActivities + update.byTokenId.values.flatMap { $0 }
         updatePoisoningCache(accountId: update.accountId, activities: allActivities)
         if let chain = update.chain {
@@ -316,11 +344,12 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
         progress.record(chain: update.chain, hasMore: update.mainHistoryHasMore)
         initialMainHistoryProgressByAccountId[update.accountId] = progress
         _ = reconcileInitialMainHistoryEndState(accountId: update.accountId)
+        applyMintedCardsFromStoredActivities(accountId: update.accountId)
         if getAccountState(update.accountId) != previousState {
             WalletCoreData.notify(event: .activitiesChanged(
                 accountId: update.accountId,
-                updatedIds: unique(allActivities.map(\.id)),
-                replacedIds: [:]
+                updatedIds: unique(allActivities.map(\.id) + (patch?.upsert.map(\.id) ?? []) + (patch?.removeIds ?? [])),
+                replacedIds: patch?.replacedIds ?? [:]
             ))
         }
         updatePendingCexSwapRefreshTask()
@@ -386,7 +415,8 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
         // The snapshot carries what came while the subscription was away, which the backend does not push
         let newActivities = Self.selectSnapshotNewActivities(page: page, held: previousState, pageChains: update.chains)
         applyNftsFromActivities(accountId: accountId, activities: newActivities, heldById: previousState.byId ?? [:])
-        applyMintedCards(accountId: accountId, activities: page.filter { $0.shouldHide != true })
+        // The stored history too: a card minted while the app was closed may have come before this launch's snapshot
+        applyMintedCardsFromStoredActivities(accountId: accountId)
         let isFuturesDisabled = getIsFuturesDisabled()
         notifyAboutNewActivities(accountId: accountId, newActivities: newActivities.filter {
             !getIsActivityHiddenFromList($0, isFuturesDisabled: isFuturesDisabled)
@@ -520,7 +550,20 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
     private func handleNewLocalActivities(update: ApiUpdate.NewLocalActivities) async {
         log.info("newLocalActivity \(update.accountId, .public)")
         let maxDepth = update.activities.count + 20
-        let chainActivities = selectRecentNonLocalActivitiesSlow(accountId: update.accountId, count: maxDepth) ?? []
+        // A deposit restored from a receipt can be older than the recent slice used to match new payments.
+        var chainActivities = selectRecentNonLocalActivitiesSlow(accountId: update.accountId, count: maxDepth) ?? []
+        let recipients = Set(update.activities.compactMap { activity -> String? in
+            guard case .transaction(let tx) = activity, tx.extra?.perpsDeposit != nil else { return nil }
+            return tx.normalizedAddress
+        })
+        if !recipients.isEmpty {
+            let recent = Set(chainActivities.map(\.id))
+            for activity in (getAccountState(update.accountId).byId ?? [:]).values {
+                guard case .transaction(let tx) = activity, !tx.isIncoming, !activity.isLocal, !recent.contains(tx.id),
+                      let address = tx.normalizedAddress, recipients.contains(address) else { continue }
+                chainActivities.append(activity)
+            }
+        }
         // The local row of a perps operation stands for the transfer the wallet has just sent, which is a local
         // row as well: the reconciler has to see it to hide it under the operation, and to give it back. It also has
         // to see the backend row of the operation, however far down the history that row is, to drop a local row the
@@ -559,6 +602,7 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
             updatedIds: unique(updatedIds),
             replacedIds: replacedIds
         ))
+        updatePendingCexSwapRefreshTask()
     }
 
     /// Not awaited: the backend answers with `newActivities` updates, which are handled in their turn
@@ -581,13 +625,8 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
         chain: ApiChain? = nil
     ) async -> ApiReconcileActivityUpdateResult? {
         do {
-            return try await Api.reconcileActivityUpdate(
-                accountId: accountId,
-                previousActivities: previousActivities,
-                confirmedActivities: confirmedActivities,
-                pendingActivities: pendingActivities,
-                contextActivities: contextActivities,
-                chain: chain
+            return try await reconcileActivityUpdate(
+                accountId, previousActivities, confirmedActivities, pendingActivities, contextActivities, chain
             )
         } catch {
             log.error("reconcileActivityUpdate failed accountId=\(accountId, .public) error=\(error, .public)")
@@ -601,10 +640,11 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
         
         var toTimestamp = selectLastMainTxTimestamp(accountId: accountId)
         var fetchedActivities: [ApiActivity] = []
+        var heldIds = Set(getAccountState(accountId).idsMain ?? [])
         
         var hasMore = true
         while hasMore {
-            let result = try await Api.fetchPastActivities(accountId: accountId, limit: limit, tokenId: nil, toTimestamp: toTimestamp)
+            let result = try await fetchPastActivities(accountId, limit, nil, toTimestamp)
             guard shouldHandleActivities(accountId: accountId) else { return }
             let activities = result.activities
             let apiHasMore = result.hasMore
@@ -628,6 +668,15 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
                 return !poisoningCache.isTransactionWithPoisoning(transaction: transaction)
             }
             fetchedActivities.append(contentsOf: activities)
+            // The backend transport answers past the oldest activity with activities the list holds again, never with
+            // an empty page. A last page that brings nothing new would be asked for again with the same cursor.
+            let isPageSpent = activities.allSatisfy { heldIds.contains($0.id) }
+                || toTimestamp.map({ activities.last!.timestamp >= $0 }) == true
+            if !apiHasMore && isPageSpent {
+                updateActivitiesIsHistoryEndReached(accountId: accountId, tokenId: nil, isReached: true)
+                break
+            }
+            heldIds.formUnion(activities.map(\.id))
             hasMore = apiHasMore
                 && (
                     filteredResult.count < limit
@@ -663,7 +712,7 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
         log.info("[inf] got new ids: \(newIds.count)")
         updatePendingCexSwapRefreshTask()
         
-        if shouldLoadWithBudget {
+        if shouldLoadWithBudget, getAccountState(accountId).isMainHistoryEndReached != true {
             await Task.yield()
             try await fetchAllActivities(accountId: accountId, limit: limit, shouldLoadWithBudget: false)
         }
@@ -767,8 +816,26 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
         getAccountState(accountId).byId?[activityId]
     }
 
+    /// The row to show for an activity kept since it was read, such as the one a success toast opens
+    public func getCurrentVersion(accountId: String, activity: ApiActivity) -> ApiActivity? {
+        selectCurrentVersion(
+            of: activity,
+            in: getAccountState(accountId).byId ?? [:],
+            replacedIds: replacedIdsByAccountId[accountId] ?? [:]
+        )
+    }
+
+    private func rememberReplacedIds(_ replacedIds: [String: String]?, accountId: String) {
+        guard let replacedIds, !replacedIds.isEmpty else { return }
+        replacedIdsByAccountId[accountId, default: [:]].merge(replacedIds) { _, new in new }
+    }
+
     private func shouldSkipCallContractReplacement(existingActivity: ApiActivity?, newActivity: ApiActivity) -> Bool {
         guard newActivity.type == .callContract else {
+            return false
+        }
+        // The record of reserve keys is a contract call the user made on purpose, so history keeps it
+        if case .transaction(let transaction) = newActivity, transaction.reserveKeyRegistration != nil {
             return false
         }
         guard let existingActivity else {
@@ -883,6 +950,7 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
             byAccountId[accountId] = nil
             pendingCardMints.remove(accountId: accountId)
             initialMainHistoryProgressByAccountId[accountId] = nil
+            replacedIdsByAccountId[accountId] = nil
             poisoningCacheById[accountId] = nil
             WalletCoreData.notify(event: .activitiesChanged(accountId: accountId, updatedIds: [], replacedIds: [:]))
         }
@@ -912,6 +980,7 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
         pendingCexSwapRefreshTask = nil
         byAccountId = [:]
         initialMainHistoryProgressByAccountId = [:]
+        replacedIdsByAccountId = [:]
         poisoningCacheById = [:]
         do {
             _ = try db.write { db in
@@ -932,6 +1001,7 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
         pendingCexSwapRefreshTask = nil
         byAccountId = [:]
         initialMainHistoryProgressByAccountId = [:]
+        replacedIdsByAccountId = [:]
         poisoningCacheById = [:]
         for accountId in accountIds {
             WalletCoreData.notify(event: .activitiesChanged(accountId: accountId, updatedIds: [], replacedIds: [:]))
@@ -940,22 +1010,59 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
     
     // MARK: - Impl
     
-    /**
-     Used for the initial activities insertion into `global`.
-     Token activity IDs are merged because different chains can report the same cross-chain swap token.
-     */
-    func addInitialActivities(accountId: String, mainActivities: [ApiActivity], byTokenId: [String: [ApiActivity]]) {
-        
-        let currentState = getAccountState(accountId)
-        
-        var byId = currentState.byId ?? [:]
+    /// Direct history arrives one chain at a time. A swap's history row and its on-chain swap can be on different
+    /// pages, and neither page knows the local intent. Only the SDK can say which rows represent the same swap.
+    private func reconcileInitialSwaps(accountId: String, activities: [ApiActivity]) async -> ApiActivitiesPatch? {
+        let swaps = activities.filter { $0.kind == .swap }.dictionaryByKey(\.id)
+        var incoming = swaps.values.filter { $0.shouldHide != true }
+        guard !incoming.isEmpty else { return nil }
+        let local = (selectLocalActivitiesSlow(accountId: accountId) ?? []).filter {
+            $0.kind == .swap && $0.extra?.reconciliation?.reason == "local-intent"
+        }
+        let held = selectCexSwapRefreshContextActivities(accountId: accountId, pendingCexSwaps: [])
+            .filter { $0.kind == .swap && !$0.isLocal && $0.shouldHide != true }
+        if local.isEmpty {
+            let ids = Set(incoming.map(\.id)).union(held.map(\.id))
+            guard ids.contains(where: getIsBackendSwapId), ids.contains(where: { !getIsBackendSwapId($0) }) else { return nil }
+        } else {
+            incoming += getAccountState(accountId).swapsHiddenByLocalIntents.filter { swaps[$0.id] == nil }
+        }
+        let result = await reconcileActivityUpdateOnSdk(
+            accountId: accountId,
+            previousActivities: local,
+            confirmedActivities: incoming,
+            pendingActivities: nil,
+            contextActivities: held
+        )
+        guard var patch = result?.patch else { return nil }
+        // The SDK also echoes unrelated swaps. Keep their original history details and any earlier projection.
+        let byId = getAccountState(accountId).byId
+        let replacements = Set(patch.replacedIds?.values.map { $0 } ?? [])
+        patch.upsert = patch.upsert.filter {
+            replacements.contains($0.id) || $0.shouldHide == true || byId?[$0.id]?.shouldHide == true
+                || $0.extra?.reconciliation?.hiddenSourceActionIds.isEmpty == false
+        }
+        guard !patch.upsert.isEmpty || !patch.removeIds.isEmpty else { return nil }
+        return patch
+    }
+
+    @discardableResult
+    func addInitialActivities(
+        accountId: String, mainActivities: [ApiActivity], byTokenId: [String: [ApiActivity]]
+    ) async -> ApiActivitiesPatch? {
         let allActivities = mainActivities + byTokenId.values.flatMap { $0 }
-        for activity in allActivities {
+        let patch = await reconcileInitialSwaps(accountId: accountId, activities: allActivities)
+        guard shouldHandleActivities(accountId: accountId) else { return nil }
+        rememberReplacedIds(patch?.replacedIds, accountId: accountId)
+        let currentState = getAccountState(accountId)
+
+        var byId = currentState.byId ?? [:]
+        for activity in allActivities + (patch?.upsert ?? []) {
             _ = upsertActivity(activity, in: &byId)
         }
-        
+
         // Activities from different blockchains arrive separately, which causes the order to be disrupted
-        let idsMain = mergeActivityIdsToMaxTime(
+        var idsMain = mergeActivityIdsToMaxTime(
             mainActivities.compactMap { byId[$0.id] == nil ? nil : $0.id },
             currentState.idsMain ?? [],
             byId: byId
@@ -969,14 +1076,36 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
             idsByTokenId[tokenId] = mergeSortedActivityIds(ids, idsByTokenId[tokenId] ?? [], byId: byId)
         }
         
+        // Keep the chain rows as pagination cursors. A token history that held a source also lists its summary.
+        let removed = Set(patch?.removeIds ?? [])
+        if let patch {
+            var summaryBySource = patch.replacedIds ?? [:]
+            for activity in patch.upsert where activity.shouldHide != true {
+                for id in activity.extra?.reconciliation?.hiddenSourceActionIds ?? [] where byId[id]?.swap?.shouldHide == true {
+                    summaryBySource[id] = activity.id
+                }
+            }
+            func includingSummaries(_ ids: [String]) -> [String] {
+                let summaries = ids.compactMap { summaryBySource[$0] }
+                let retained = ids.filter { !removed.contains($0) }
+                return summaries.isEmpty ? retained : mergeSortedActivityIds(summaries, retained, byId: byId)
+            }
+            idsMain = includingSummaries(idsMain)
+            idsByTokenId = idsByTokenId.mapValues(includingSummaries)
+            for id in removed { byId[id] = nil }
+        }
         let newestActivitiesByTokenId = _getNewestActivitiesByTokenId(byId: byId, idsByTokenId: idsByTokenId, newestActivitiesByTokenId: currentState.newestActivitiesByTokenId, tokenIds: newIdsByTokenId.keys)
-        
+
         withAccountState(accountId) {
             $0.byId = byId
             $0.idsMain = idsMain
             $0.idsByTokenId = idsByTokenId
+            if !removed.isEmpty {
+                $0.localActivityIds?.removeAll(where: removed.contains)
+            }
             $0.newestActivitiesByTokenId = newestActivitiesByTokenId
         }
+        return patch
     }
     
     /**
@@ -1346,22 +1475,17 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
     }
 
     private func refreshPendingCexSwaps(accountId: String) async {
-        // The backend transport follows the swaps itself and pushes every change of their rows
-        guard !ConfigStore.shared.isTransportEnabled else {
-            return
-        }
-        let pendingCexSwaps = pendingCexSwapActivities(accountId: accountId)
-        let items = pendingCexSwapIds(accountId: accountId).map { ApiFetchSwapItem(id: $0, chain: .ton) }
-        guard !items.isEmpty else {
-            return
-        }
+        // The transport follows backend swaps. A standalone deposit settles on its payment row instead.
+        let ids = getIsTransportEnabled() ? [] : pendingCexSwapIds(accountId: accountId)
+        let items = ids.map { ApiFetchSwapItem(id: $0, chain: .ton) }
+        let existingActivities = items.isEmpty
+            ? (getAccountState(accountId).byId ?? [:]).values.filter(getShouldPollBalanceDeposit)
+            : selectCexSwapRefreshContextActivities(accountId: accountId, pendingCexSwaps: pendingCexSwapActivities(accountId: accountId))
+        guard !items.isEmpty || !existingActivities.isEmpty else { return }
 
         do {
-            let existingActivities = selectCexSwapRefreshContextActivities(
-                accountId: accountId,
-                pendingCexSwaps: pendingCexSwaps
-            )
             let result = try await Api.fetchSwaps(accountId: accountId, items: items, existingActivities: existingActivities)
+            guard shouldHandleActivities(accountId: accountId) else { return }
             let updatedIds = unique(applyFetchedCexSwaps(accountId: accountId, result: result))
             if !updatedIds.isEmpty {
                 WalletCoreData.notify(event: .activitiesChanged(accountId: accountId, updatedIds: updatedIds, replacedIds: [:]))
@@ -1438,10 +1562,9 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
 
     /// Whether the current account holds pending swaps that nothing but this store follows
     private func shouldPollCurrentAccountSwaps() -> Bool {
-        guard !ConfigStore.shared.isTransportEnabled, let accountId = AccountStore.accountId else {
-            return false
-        }
-        return !pendingCexSwapIds(accountId: accountId).isEmpty
+        guard let accountId = AccountStore.accountId else { return false }
+        return (getAccountState(accountId).byId ?? [:]).values.contains(where: getShouldPollBalanceDeposit)
+            || (!getIsTransportEnabled() && !pendingCexSwapIds(accountId: accountId).isEmpty)
     }
 
     private func pendingCexSwapIds(accountId: String) -> [String] {
@@ -1461,12 +1584,16 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
 
         // Other updates can settle swaps while the polling request is in flight
         let byId = getAccountState(accountId).byId ?? [:]
-        patch.upsert = patch.upsert.map { activity in
-            guard case .swap(let swap) = activity,
-                  swap.cex != nil || getIsBackendSwapId(swap.id) else {
-                return activity
+        patch.upsert = mergePolledSwapActivities(patch.upsert, byId: byId).compactMap { activity in
+            if case .transaction(let transfer) = activity, let deposit = transfer.extra?.perpsDeposit, deposit.backendSwapId == nil {
+                // Apply the outcome to the latest transfer. The chain may have replaced the local row meanwhile.
+                guard case .transaction(var current) = byId[activity.id],
+                      let pending = current.extra?.perpsDeposit, pending.isPending, pending.swapId == deposit.swapId else { return nil }
+                current.extra?.perpsDeposit = deposit
+                if transfer.status == .failed { current.status = .failed }
+                return .transaction(current)
             }
-            return preserveActivityStatusProgress(existingActivity: byId[activity.id], incomingActivity: activity)
+            return activity
         }
 
         return applyActivitiesPatch(accountId: accountId, patch: patch, visibleChain: nil)
@@ -1474,6 +1601,7 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
 
     @discardableResult
     func applyActivitiesPatch(accountId: String, patch: ApiActivitiesPatch, visibleChain: ApiChain?) -> [String] {
+        rememberReplacedIds(patch.replacedIds, accountId: accountId)
         var updatedIds: [String] = []
         let hiddenUpsertIds = patch.upsert.filter { !getIsActivityIndexed($0) }.map(\.id)
 
@@ -1670,16 +1798,33 @@ public actor _ActivityStore: WalletCoreData.EventsObserver {
         pendingCardMints.isMinting(accountId: accountId)
     }
 
-    public func markCardMintSubmitted(accountId: String, since date: Date) {
+    /// Taken right before a mint is sent and passed to `markCardMintSubmitted`: the cards and refunds known then are
+    /// earlier mints'
+    public func cardMintPriorOutcomeIds(accountId: String) -> Set<String> {
+        PendingCardMints.outcomeIds(in: (getAccountState(accountId).byId ?? [:]).values)
+    }
+
+    public func markCardMintSubmitted(accountId: String, since date: Date, priorOutcomeIds: Set<String>) {
         guard shouldHandleActivities(accountId: accountId) else { return }
-        pendingCardMints.recordSubmission(accountId: accountId, since: date)
+        pendingCardMints.recordSubmission(accountId: accountId, since: date, priorOutcomeIds: priorOutcomeIds)
         // A confirmed delivery can reach the store before the submission callback.
+        applyMintedCardsFromStoredActivities(accountId: accountId)
+    }
+
+    /// Run by `WalletCoreData.restoreNfts` at launch
+    public func applyMintedCardsFromRestoredActivities() {
+        for accountId in byAccountId.keys {
+            applyMintedCardsFromStoredActivities(accountId: accountId)
+        }
+    }
+
+    private func applyMintedCardsFromStoredActivities(accountId: String) {
         applyMintedCards(accountId: accountId, activities: (getAccountState(accountId).byId ?? [:]).values)
     }
 
     private func applyMintedCards(accountId: String, activities: some Collection<ApiActivity>) {
         guard case .minted(let nft) = pendingCardMints.consume(accountId: accountId, activities: activities) else { return }
-        NftStore.applyMintedMwCard(accountId: accountId, nft: nft)
+        NftStore.applyMintedMyWalletCard(accountId: accountId, nft: nft)
     }
 
     /// The stream repeats confirmed activities, after an account switch for one. They have moved their NFTs already.

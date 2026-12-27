@@ -11,6 +11,7 @@ module.exports = {
     // Vite import suffixes for bundled workers, asset URLs and raw file contents
     '\\?(worker|url|raw)$': '<rootDir>/tests/staticFileMock.js',
     // `import.meta.glob` has no Jest counterpart
+    '/addons/walletStorageKeys$': '<rootDir>/tests/addonModules/walletStorageKeys.ts',
     '/apiAddonModules$': '<rootDir>/tests/addonModules/api.ts',
     '/uiAddonModules$': '<rootDir>/tests/addonModules/ui.ts',
   },
@@ -42,13 +43,14 @@ module.exports = {
   // `queueMicrotask` too.
   fakeTimers: { doNotFake: ['queueMicrotask'] },
   transform: {
-    '\\.(jsx?|tsx?)$': ['babel-jest', {
+    '\\.(mjs|jsx?|tsx?)$': ['babel-jest', {
       ...babelConfig,
       plugins: [...babelConfig.plugins, 'babel-plugin-transform-import-meta'],
     }],
   },
-  // ESM-only packages: `uint8arrays` and `multiformats` come with the WalletConnect SDK
+  // WalletConnect and the reserve-key algorithms have ESM-only dependencies.
   transformIgnorePatterns: [
-    '/node_modules/(?!(axios|uint8arrays|multiformats)/)',
+    '/node_modules/(?!@ton/crypto/post-quantum\\.mjs$|'
+      + '(?:axios|uint8arrays|multiformats|@noble/(?:post-quantum|hashes|curves|ciphers))/)',
   ],
 };

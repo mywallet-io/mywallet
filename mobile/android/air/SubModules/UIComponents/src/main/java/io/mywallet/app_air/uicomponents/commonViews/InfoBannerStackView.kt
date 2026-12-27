@@ -35,6 +35,7 @@ import io.mywallet.app_air.uicomponents.widgets.WImageButton
 import io.mywallet.app_air.uicomponents.widgets.WLabel
 import io.mywallet.app_air.uicomponents.widgets.WProtectedView
 import io.mywallet.app_air.uicomponents.widgets.WThemedView
+import io.mywallet.app_air.uicomponents.widgets.stories.StoriesPresentationSource
 import io.mywallet.app_air.walletbasecontext.localization.LocaleController
 import io.mywallet.app_air.walletbasecontext.theme.ViewConstants
 import io.mywallet.app_air.walletbasecontext.theme.WColor
@@ -59,6 +60,8 @@ class InfoBannerStackView @JvmOverloads constructor(
         // Cards floating over content: glass in front, frosted behind
         FLOATING
     }
+
+    class TestViewIds(val card: Int, val action: Int, val close: Int)
 
     private data class Card(val promotion: ApiPromotion, val view: BannerView)
     private data class Position(
@@ -107,6 +110,9 @@ class InfoBannerStackView @JvmOverloads constructor(
     var onAction: ((ApiPromotion) -> Unit)? = null
     var onDismiss: ((ApiPromotion) -> Unit)? = null
     var onTransitionFinished: (() -> Unit)? = null
+
+    // Only the front card carries them, so a selector never finds a card behind it
+    var testViewIds: (ApiPromotion) -> TestViewIds? = { null }
 
     // What floating cards blur; it must not contain the stack
     var glassRoot: ViewGroup? = null
@@ -190,6 +196,10 @@ class InfoBannerStackView @JvmOverloads constructor(
         alpha = if (isAppearing && animate) 0f else 1f
         pendingAnimation = animate
         cards.forEach { it.view.setActionLoading(it.promotion.id == loadingActionId) }
+        cards.forEachIndexed { index, card ->
+            card.view.setTestViewIds(if (index == 0) testViewIds(card.promotion) else null)
+        }
+        departingCard?.view?.setTestViewIds(null)
         setInteractionEnabled(!animate)
         updateTheme()
         requestLayout()
@@ -631,6 +641,11 @@ class InfoBannerStackView @JvmOverloads constructor(
     private val cardRadius: Float
         get() = if (style == Style.INLINE && ViewConstants.BLOCK_RADIUS == 0f) 0f else 26f.dp
 
+    /** The front card, for the stories its button opens to grow out of and close back into. */
+    fun makeStoriesSource(): StoriesPresentationSource? = cards.firstOrNull()?.view?.let { card ->
+        StoriesPresentationSource(card, cardRadius, isValid = { card.isAttachedToWindow })
+    }
+
     private fun cardBackground() = GradientDrawable().apply {
         cornerRadius = cardRadius
         setColor(WColor.Background.color)
@@ -709,7 +724,8 @@ class InfoBannerStackView @JvmOverloads constructor(
         } else {
             null
         }
-        private var verticalBody = false
+        private var isActionOnOwnRow = false
+        private var inlineActionTop = 0
         var contentOpacity = 1f
             set(value) {
                 field = value
@@ -721,8 +737,10 @@ class InfoBannerStackView @JvmOverloads constructor(
                 backplateGlass?.alpha = 1f - value
             }
 
+        private val ownIds = TestViewIds(generateViewId(), actionButton.id, closeButton.id)
+
         init {
-            id = generateViewId()
+            id = ownIds.card
             minimumHeight = 90.dp
             if (style == Style.FLOATING) {
                 // The glass reaches past the card for its rim and shadow
@@ -776,6 +794,13 @@ class InfoBannerStackView @JvmOverloads constructor(
             }
         }
 
+        fun setTestViewIds(ids: TestViewIds?) {
+            val applied = ids ?: ownIds
+            id = applied.card
+            actionButton.id = applied.action
+            closeButton.id = applied.close
+        }
+
         fun setActionLoading(loading: Boolean) {
             isActionLoading = loading
             isEnabled = isInteractive && !loading
@@ -798,29 +823,33 @@ class InfoBannerStackView @JvmOverloads constructor(
                 MeasureSpec.makeMeasureSpec(bodyWidth, MeasureSpec.AT_MOST),
                 unspecified
             )
-            // Same rule as iOS: the description keeps most of the row, so a wide button moves below it.
-            verticalBody = resources.configuration.fontScale >= 1.3f ||
-                actionButton.measuredWidth > bodyWidth * 0.4f
-            val descriptionWidth = if (verticalBody) {
-                bodyWidth
-            } else {
-                bodyWidth -
-                    actionButton.measuredWidth -
-                    10.dp
-            }
+            // A size the label remembers would leave its lines as they were for another width
+            descriptionLabel.forceLayout()
             descriptionLabel.measure(
-                MeasureSpec.makeMeasureSpec(descriptionWidth.coerceAtLeast(0), MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(bodyWidth, MeasureSpec.EXACTLY),
                 unspecified
             )
+            // The description takes the full width; the button joins its last line with its top on that
+            // line's baseline, so it never rises over the previous line, when it fits there
+            val textLayout = descriptionLabel.layout
+            val lastLine = (textLayout?.lineCount ?: 1) - 1
+            val lastLineWidth = textLayout?.getLineWidth(lastLine)?.toInt() ?: bodyWidth
+            isActionOnOwnRow = resources.configuration.fontScale >= 1.3f ||
+                lastLineWidth + 12.dp + actionButton.measuredWidth > bodyWidth
+            inlineActionTop =
+                descriptionLabel.paddingTop + (textLayout?.getLineBaseline(lastLine) ?: 0)
             closeButton.measure(
                 MeasureSpec.makeMeasureSpec(48.dp, MeasureSpec.EXACTLY),
                 MeasureSpec.makeMeasureSpec(48.dp, MeasureSpec.EXACTLY)
             )
-            val bodyHeight = if (verticalBody) {
+            val bodyHeight = if (isActionOnOwnRow) {
                 descriptionLabel.measuredHeight + 8.dp +
                     actionButton.measuredHeight
             } else {
-                maxOf(descriptionLabel.measuredHeight + 8.dp, actionButton.measuredHeight)
+                maxOf(
+                    descriptionLabel.measuredHeight + 8.dp,
+                    inlineActionTop - 1.dp + actionButton.measuredHeight + 7.dp
+                )
             }
             setMeasuredDimension(
                 width,
@@ -843,7 +872,11 @@ class InfoBannerStackView @JvmOverloads constructor(
             place(
                 actionButton,
                 width - 14.dp - actionButton.measuredWidth,
-                bodyBottom - actionButton.measuredHeight - 7.dp
+                if (isActionOnOwnRow) {
+                    bodyBottom - actionButton.measuredHeight - 7.dp
+                } else {
+                    bodyTop - 1.dp + inlineActionTop
+                }
             )
             // The stack lays cards out at heights between the measured ones, so the glass follows the frame
             val height = bottom - top
@@ -909,6 +942,13 @@ class InfoBannerStackView @JvmOverloads constructor(
         }
 
         fun updateText() {
+            if (banner.actionButton.isOfficeAction) {
+                titleLabel.text = banner.title
+                descriptionLabel.text = banner.description
+                actionButton.text = banner.actionButton.title
+                contentDescription = "${banner.title}. ${banner.description}"
+                return
+            }
             val isSensitiveDataHidden = WGlobalStorage.getIsSensitiveDataProtectionOn()
             val textValues = banner.textValues.map { (key, value) ->
                 key to if (isSensitiveDataHidden && key == "%amount%") "***" else value

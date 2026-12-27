@@ -4,15 +4,10 @@ import type {
   ApiActivity,
   ApiChain,
   ApiNft,
-  ApiTransactionActivity,
 } from '../../../api/types';
 import type { GlobalState } from '../../types';
 
-import {
-  MINT_CARD_ADDRESS,
-  MINT_CARD_REFUND_COMMENT,
-  MW_CARDS_COLLECTION,
-} from '../../../config';
+import { MYWALLET_CARDS_COLLECTION } from '../../../config';
 import {
   DNS_TRANSACTION_TYPES,
   getBackendRowId,
@@ -20,6 +15,7 @@ import {
   getIsActivityPending,
   getIsActivityPendingForUser,
   getIsHiddenNftActivity,
+  getIsTxIdLocal,
 } from '../../../util/activities';
 import { sortActivities } from '../../../util/activities/order';
 import { getOrderedAccountChains } from '../../../util/chain';
@@ -40,6 +36,8 @@ import {
   selectCexSwapRefreshContextActivities,
   selectFuturesReconciliationActivities,
 } from '../../helpers/cexSwapRefresh';
+import { installCard, processCardMintingActivity, resolveCardMintFromHistory } from '../../helpers/mintCard';
+import { isLaterNftTransfer } from '../../helpers/nfts';
 import { addActionHandler, getActions, getGlobal, setGlobal } from '../../index';
 import {
   addInitialAccountActivities,
@@ -55,16 +53,15 @@ import {
   replaceCurrentSwapId,
   replaceCurrentTransferId,
   replacePendingActivities,
-  updateAccountState,
   updateNft,
   whitelistNft,
 } from '../../reducers';
 import {
   selectAccountNftByAddress,
   selectAccountOrAuthAccount,
-  selectAccountSettings,
   selectAccountState,
   selectAccountTokens,
+  selectCurrentAccountId,
   selectIsFuturesDisabled,
   selectIsTransportEnabled,
   selectLocalActivitiesSlow,
@@ -100,7 +97,11 @@ addActionHandler('apiUpdate', async (global, actions, update) => {
       updatePoisoningCacheOfAccount(global, accountId, mainActivities);
 
       global = addInitialActivities(global, accountId, mainActivities, byTokenId, chain, mainHistoryHasMore);
+      const historyMint = resolveCardMintFromHistory(global, accountId);
+      global = historyMint.global;
       setGlobal(global);
+
+      if (historyMint.cardToInstall) installCard(accountId, historyMint.cardToInstall, true);
 
       void preloadTopTokenHistory(accountId, chain);
       break;
@@ -132,7 +133,7 @@ addActionHandler('apiUpdate', async (global, actions, update) => {
         // brings nothing new: the account had no history to add it to.
         const newActivities = held?.idsMain
           ? confirmedActivities.filter((activity) => !getIsActivityPending(activity)
-            && (!held.byId[activity.id] || getIsActivityPending(held.byId[activity.id])))
+            && isNewActivity(activity, held.byId[activity.id]))
           : [];
 
         updatePoisoningCacheOfAccount(global, accountId, activities);
@@ -177,16 +178,17 @@ addActionHandler('apiUpdate', async (global, actions, update) => {
         );
         const effects = applyNftEffectsOfNewActivities(global, accountId, newActivities, held?.byId);
         global = effects.global;
+        const historyMint = resolveCardMintFromHistory(global, accountId);
+        global = historyMint.global;
 
         setGlobal(global);
 
-        if (effects.cardToInstall) installCard(accountId, effects.cardToInstall);
+        const cardToInstall = historyMint.cardToInstall ?? effects.cardToInstall;
+        const isMinted = Boolean(historyMint.cardToInstall) || effects.isMinted;
+        if (cardToInstall) installCard(accountId, cardToInstall, isMinted);
       });
 
-      // The transport gives a snapshot to every account, and the user sees the token histories of the open one only
       global = getGlobal();
-      if (accountId !== global.currentAccountId) break;
-
       const chains = getOrderedAccountChains(selectAccountOrAuthAccount(global, accountId)?.byChain ?? {});
       for (const chain of chains) {
         void preloadTopTokenHistory(accountId, chain);
@@ -205,6 +207,19 @@ addActionHandler('apiUpdate', async (global, actions, update) => {
 
         const maxCheckDepth = activities.length + 20;
         const chainActivities = selectRecentNonLocalActivitiesSlow(global, accountId, maxCheckDepth);
+        // A recovered deposit may already be deep in token history. Give the SDK the outgoing rows of its
+        // recipients as well, so it can match the signed transaction even after a long absence.
+        const recipients = new Set(activities.flatMap((row) => (
+          row.kind === 'transaction' && row.extra?.perpsDeposit ? [row.normalizedAddress] : []
+        )));
+        if (recipients.size) {
+          const byId = selectAccountState(global, accountId)?.activities?.byId ?? {};
+          const recent = new Set(chainActivities.map(({ id }) => id));
+          for (const row of Object.values(byId)) {
+            if (row.kind === 'transaction' && !row.isIncoming && recipients.has(row.normalizedAddress)
+              && !recent.has(row.id) && !getIsTxIdLocal(row.id)) chainActivities.push(row);
+          }
+        }
         // The local row of a perps operation stands for the transfer the wallet has just predicted, which is a
         // local row as well: the reconciler has to see it to hide it under the operation, and to give it back.
         // It also has to see the backend row of the operation, however far down the history that row is, to drop
@@ -264,6 +279,11 @@ addActionHandler('apiUpdate', async (global, actions, update) => {
 
     case 'newActivities': {
       const { accountId, activities: newConfirmedActivities, pendingActivities, chain } = update;
+      if (newConfirmedActivities.some((activity) => (
+        activity.kind === 'transaction' && activity.status === 'completed' && activity.reserveKeyRegistration
+      ))) {
+        actions.checkReserveKeyPublication({ accountId });
+      }
       await runActivityUpdateInOrder(accountId, async () => {
         global = getGlobal();
         const { activities } = selectAccountState(global, accountId) ?? {};
@@ -320,7 +340,7 @@ addActionHandler('apiUpdate', async (global, actions, update) => {
 
         setGlobal(global);
 
-        if (effects.cardToInstall) installCard(accountId, effects.cardToInstall);
+        if (effects.cardToInstall) installCard(accountId, effects.cardToInstall, effects.isMinted);
       });
 
       break;
@@ -387,6 +407,14 @@ function notifyAboutNewActivities(global: GlobalState, accountId: string, newAct
   }
 }
 
+function isNewActivity(activity: ApiActivity, previous: ApiActivity | undefined) {
+  if (!previous || getIsActivityPending(previous)) return true;
+
+  // TON can send a confirmed transfer in pendingActivities. It is visible in history before it changes NFT ownership.
+  return previous.status === 'confirmed' && activity.status === 'completed'
+    && activity.kind === 'transaction' && activity.nft?.chain === 'ton';
+}
+
 /**
  * Applies what new activities change besides the histories: the ownership of their NFTs, the whitelist of a bought NFT
  * and the card minting they end. Returns the card to install once the global is set.
@@ -401,18 +429,22 @@ function applyNftEffectsOfNewActivities(
 
   // NFT polling is executed at long intervals, so a transaction-event with an NFT can arrive
   // long before the next polling round. Apply the change to local NFT state immediately so the UI
-  // reflects new ownership (incl. MW-card auto-install) without waiting for polling.
+  // reflects new ownership (incl. My Wallet Card auto-install) without waiting for polling.
   // A subsequent `nftReceived`/`nftSent` socket update or polling round is idempotent here.
   // Ownership changes are applied from oldest to newest, so an NFT received and then sent within
   // one batch ends up not owned.
   //
-  // The stream repeats already confirmed activities, for example after an account switch. Those have been
+  // The stream repeats finalized activities, for example after an account switch. Those have been
   // applied already, and applying an old transfer again would remove an NFT that has come back since.
   for (const activity of sortActivities(activities, true)) {
     if (activity.kind !== 'transaction' || !activity.nft || activity.status === 'failed') continue;
 
-    const knownActivity = heldById?.[activity.id];
-    if (knownActivity && !getIsActivityPending(knownActivity)) continue;
+    if (!isNewActivity(activity, heldById?.[activity.id])) continue;
+    // On reconnect a later transfer may have finalized before this one.
+    if (heldById?.[activity.id]?.status === 'confirmed'
+      && Object.values(heldById).some((other) => other.status === 'completed' && isLaterNftTransfer(other, activity))) {
+      continue;
+    }
 
     // Renewing a domain or changing its records leaves the domain with the wallet
     if (DNS_TRANSACTION_TYPES.has(activity.type)) continue;
@@ -430,18 +462,15 @@ function applyNftEffectsOfNewActivities(
     const isNftIncoming = activity.type === 'nftTrade' ? !activity.isIncoming : activity.isIncoming;
 
     if (isNftIncoming) {
+      const owned = selectAccountState(global, accountId)?.nfts?.ownedMwCardAddresses;
       global = applyIncomingNftFromActivity(global, accountId, activity.nft);
 
       if (activity.type === 'nftTrade') {
         global = whitelistNft(global, accountId, activity.nft.address);
       }
 
-      if (activity.nft.collectionAddress === MW_CARDS_COLLECTION) {
-        const settings = selectAccountSettings(global, accountId);
-
-        if (!settings?.cardBackgroundNft) {
-          receivedCards.unshift(activity.nft);
-        }
+      if (activity.nft.collectionAddress === MYWALLET_CARDS_COLLECTION && !owned?.includes(activity.nft.address)) {
+        receivedCards.unshift(activity.nft);
       }
     } else {
       // Only NFT polling tells a sale contract from a new owner, so a listing transfer looks like a send here.
@@ -457,67 +486,25 @@ function applyNftEffectsOfNewActivities(
     }
   }
 
-  // Clears `isCardMinting` once the minted card or the refund arrives
+  // Ends the card minting once the minted card or the refund arrives
   const cardMinting = processCardMintingActivity(global, accountId, activities);
   global = cardMinting.global;
 
-  // The minted card replaces the current card background. Received cards are collected only when
-  // there is no background, and the newest of them wins.
+  // A mint replaces the current background. Otherwise installCard checks the slot for the newest receipt.
   //
   // A card sent later in the same batch is no longer among the account NFTs, so the next candidate
   // is installed instead.
-  const cardToInstall = [cardMinting.mintedCard, ...receivedCards]
+  const mintedCard = cardMinting.delivery?.nft;
+  const cardToInstall = [mintedCard, ...receivedCards]
     .find((card) => card && selectAccountNftByAddress(global, accountId, card.address));
 
-  return { global, cardToInstall };
-}
-
-/**
- * Runs once the caller has set its global. After `await callApi(...)` the TeactN action queue is empty, so each action
- * runs immediately and writes its own global (see `handleAction` in `teactn.tsx`), which a later `setGlobal` of the
- * caller's older copy would overwrite.
- */
-function installCard(accountId: string, card: ApiNft) {
-  getActions().setCardBackgroundNft({ nft: card, accountId });
-  getActions().installAccentColorFromNft({ nft: card, accountId });
-}
-
-function processCardMintingActivity(global: GlobalState, accountId: string, activities: ApiActivity[]) {
-  const { isCardMinting } = selectAccountState(global, accountId) || {};
-
-  if (!isCardMinting || !activities.length) {
-    return { global };
-  }
-
-  const mintCardActivity = activities.find((activity) => {
-    return activity.kind === 'transaction'
-      && activity.isIncoming
-      && activity?.nft?.collectionAddress === MW_CARDS_COLLECTION;
-  });
-
-  const refundActivity = activities.find((activity) => {
-    return activity.kind === 'transaction'
-      && activity.isIncoming
-      && activity.fromAddress === MINT_CARD_ADDRESS
-      && activity?.comment === MINT_CARD_REFUND_COMMENT;
-  });
-
-  if (mintCardActivity) {
-    const nft = (mintCardActivity as ApiTransactionActivity).nft!;
-
-    global = updateAccountState(global, accountId, { isCardMinting: undefined });
-
-    return { global, mintedCard: nft };
-  }
-
-  if (refundActivity) {
-    global = updateAccountState(global, accountId, { isCardMinting: undefined });
-  }
-
-  return { global };
+  return { global, cardToInstall, isMinted: Boolean(cardToInstall) && cardToInstall === mintedCard };
 }
 
 async function preloadTopTokenHistory(accountId: string, chain: ApiChain) {
+  // The transport loads the activities of every account, and the user sees the token histories of the open one only
+  if (accountId !== selectCurrentAccountId(getGlobal())) return;
+
   const { fetchPastActivities } = getActions();
 
   await waitFor(() => !!selectAccountTokens(getGlobal(), accountId), SEC, 10);

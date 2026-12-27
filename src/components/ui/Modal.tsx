@@ -25,6 +25,7 @@ import windowSize from '../../util/windowSize';
 
 import freezeWhenClosed from '../../hooks/freezeWhenClosed';
 import { useDeviceScreen } from '../../hooks/useDeviceScreen';
+import useFlag from '../../hooks/useFlag';
 import useHistoryBack from '../../hooks/useHistoryBack';
 import useLang from '../../hooks/useLang';
 import useLastCallback from '../../hooks/useLastCallback';
@@ -40,7 +41,9 @@ type OwnProps = {
   title?: string | TeactNode;
   className?: string;
   dialogClassName?: string;
+  ariaLabel?: string;
   titleClassName?: string;
+  headerClassName?: string;
   contentClassName?: string;
   isOpen?: boolean;
   isCompact?: boolean;
@@ -51,6 +54,8 @@ type OwnProps = {
   shouldDimParent?: boolean;
   noBackdrop?: boolean;
   noBackdropClose?: boolean;
+  /** Holds the modal open: every way of closing it waits, and Back closes it once this is off */
+  noClose?: boolean;
   header?: any;
   hasCloseButton?: boolean;
   closeButtonTestId?: string;
@@ -87,7 +92,9 @@ function Modal({
   title,
   className,
   dialogClassName,
+  ariaLabel,
   titleClassName,
+  headerClassName,
   contentClassName,
   isOpen,
   isCompact,
@@ -97,6 +104,7 @@ function Modal({
   isKeyboardDisabled,
   noBackdrop,
   noBackdropClose,
+  noClose,
   header,
   hasCloseButton,
   closeButtonTestId,
@@ -105,7 +113,10 @@ function Modal({
   onCloseAnimationEnd,
   onEnter,
 }: OwnProps): TeactJsx {
-  const onClose = useLastCallback(onCloseProp);
+  const onClose = useLastCallback(() => {
+    if (!noClose) onCloseProp();
+  });
+  const [isBackRecordSpent, markBackRecordSpent, unmarkBackRecordSpent] = useFlag();
 
   const lang = useLang();
 
@@ -119,7 +130,20 @@ function Modal({
   const animationDuration = (isPortrait ? CLOSE_DURATION_PORTRAIT : CLOSE_DURATION) + ANIMATION_END_DELAY;
   const isSlideUp = !isCompact && isPortrait;
 
-  useHistoryBack({ isActive: isOpen, onBack: onClose, shouldIgnoreForTelegram: isCompact });
+  // Back takes its record even when the modal stays open, so a held modal places a new record for the next Back
+  const handleBack = useLastCallback(() => {
+    if (noClose) {
+      markBackRecordSpent();
+    } else {
+      onClose();
+    }
+  });
+
+  useEffect(() => {
+    if (isBackRecordSpent) unmarkBackRecordSpent();
+  }, [isBackRecordSpent]);
+
+  useHistoryBack({ isActive: isOpen && !isBackRecordSpent, onBack: handleBack, shouldIgnoreForTelegram: isCompact });
 
   useEffect(() => {
     if (!IS_TELEGRAM_APP || !isOpen || isCompact) return undefined;
@@ -214,6 +238,8 @@ function Modal({
     return undefined;
   }
 
+  const isCloseButtonShown = hasCloseButton && !noClose;
+
   function renderHeader() {
     if (header) {
       return header;
@@ -224,18 +250,18 @@ function Modal({
     }
 
     return (
-      <div className={buildClassName(styles.header, styles.header_wideContent)}>
+      <div className={buildClassName(styles.header, styles.header_wideContent, headerClassName)}>
         <div
           className={buildClassName(
             styles.title,
             styles.singleTitle,
-            !hasCloseButton && styles.titleFullWidth,
+            !isCloseButtonShown && styles.titleFullWidth,
             titleClassName,
           )}
         >
           {title}
         </div>
-        {hasCloseButton && (
+        {isCloseButtonShown && (
           <Button
             isRound
             testId={closeButtonTestId}
@@ -269,11 +295,11 @@ function Modal({
 
   return (
     <Portal>
-      <div ref={modalRef} className={fullClassName} tabIndex={-1} role="dialog">
+      <div ref={modalRef} className={fullClassName} tabIndex={-1} role="dialog" aria-label={ariaLabel}>
         <div className={styles.container}>
           <div
             className={buildClassName(styles.backdrop, hasOwnBackdrop && !noBackdrop && styles.backdropTint)}
-            onClick={!noBackdropClose ? onClose : undefined}
+            onClick={!noBackdropClose && !noClose ? onClose : undefined}
           />
           <div
             className={buildClassName(styles.dialog, dialogClassName)}
@@ -305,4 +331,10 @@ function getCanCloseModal(lastScrollRef: RefObject<number | undefined>, el?: HTM
   const scrollEl = el?.closest('.custom-scroll');
 
   return !scrollEl || scrollEl.scrollTop === 0;
+}
+
+export function getIsInTopModal(element: HTMLElement) {
+  const entries = Array.from(openModalEntries);
+
+  return Boolean(entries[entries.length - 1]?.element.contains(element));
 }

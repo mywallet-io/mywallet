@@ -23,6 +23,7 @@ struct SettingsItem: Equatable, Identifiable {
         case connectedApps
         case language
         case security
+        case quantumProtection
         case walletVersions
         case tips
         case helpCenter
@@ -59,11 +60,12 @@ extension SettingsItem.Identifier {
         case .connectedApps: "settings_item_connected_apps"
         case .language: "settings_item_language"
         case .security: "settings_item_security"
+        case .quantumProtection: "settings_item_quantum_protection"
         case .walletVersions: "settings_item_wallet_versions"
-        case .tips: "settings_item_mw_features"
+        case .tips: "settings_item_app_features"
         case .helpCenter: "settings_item_help_center"
         case .support: "settings_item_ask_a_question"
-        case .about: "settings_item_about_mw"
+        case .about: "settings_item_about_app"
         case .useResponsibly: "settings_item_use_responsibility"
         case .portfolio: "settings_item_portfolio"
         }
@@ -171,6 +173,15 @@ extension SettingsItem.Identifier {
                 id: self,
                 icon: .airBundle("SecurityIcon"),
                 title: lang("Security"),
+                hasPrimaryColor: false,
+                hasChild: true,
+                isDangerous: false
+            )
+        case .quantumProtection:
+            return SettingsItem(
+                id: self,
+                icon: UIImage.airBundle("QuantumProtectionIcon"),
+                title: lang("Quantum Readiness"),
                 hasPrimaryColor: false,
                 hasChild: true,
                 isDangerous: false

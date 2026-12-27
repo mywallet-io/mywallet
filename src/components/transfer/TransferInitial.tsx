@@ -59,6 +59,7 @@ import Button from '../ui/Button';
 import FeeLine from '../ui/FeeLine';
 import Modal from '../ui/Modal';
 import Transition from '../ui/Transition';
+import WarningMessage from '../ui/WarningMessage';
 import CommentSection from './CommentSection';
 import NftChips from './NftChips';
 import NftInfo from './NftInfo';
@@ -95,6 +96,7 @@ interface StateProps {
   scamWarningType?: ScamWarningType;
   isAllowSuspiciousActions: boolean;
   isTransferReadonly?: boolean;
+  isTestCardReturn?: boolean;
   explainedFee?: ExplainedTransferFee;
   accountId?: string;
   accountTitle?: string;
@@ -147,6 +149,7 @@ function TransferInitial({
   scamWarningType,
   isAllowSuspiciousActions,
   isTransferReadonly,
+  isTestCardReturn,
   explainedFee,
   accountId,
   accountTitle,
@@ -574,7 +577,13 @@ function TransferInitial({
             />
           )}
 
-          {doesSupportComment && (
+          {isTestCardReturn && (
+            <WarningMessage>
+              {lang('Return this test card to the reserve? The purchase price will not be refunded.')}
+            </WarningMessage>
+          )}
+
+          {doesSupportComment && !isTestCardReturn && (
             <CommentSection
               comment={comment}
               shouldEncrypt={shouldEncrypt}
@@ -594,11 +603,11 @@ function TransferInitial({
 
             <div className={styles.buttons}>
               <Button
-                isDisabled={shouldDisableClearButton || isLoading}
+                isDisabled={(!isTestCardReturn && shouldDisableClearButton) || isLoading}
                 className={styles.button}
-                onClick={handleClear}
+                onClick={isTestCardReturn ? handleCloseClick : handleClear}
               >
-                {lang('Clear')}
+                {lang(isTestCardReturn ? 'Cancel' : 'Clear')}
               </Button>
               <Button
                 isPrimary
@@ -749,6 +758,7 @@ export default memo(
         scamWarningType,
         isAllowSuspiciousActions: selectIsAllowSuspiciousActions(global, currentAccountId),
         isTransferReadonly,
+        isTestCardReturn: Boolean(global.currentTransfer.testCardReturnAddress),
         explainedFee,
         accountId: currentAccountId,
         accountTitle: currentAccount?.title,

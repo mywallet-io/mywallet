@@ -11,10 +11,10 @@ extension ApiCardInfo {
 }
 
 struct MintCardTypeInfo: Identifiable, Sendable {
-    let type: ApiMwCardType
+    let type: ApiMyWalletCardType
     let displayNameKey: String
 
-    var id: ApiMwCardType { type }
+    var id: ApiMyWalletCardType { type }
 
     static let ordered: [Self] = [
         .init(type: .standard, displayNameKey: "Standard Card"),
@@ -29,11 +29,11 @@ struct MintCardTypeInfo: Identifiable, Sendable {
     }
 
     var videoURL: URL? {
-        URL(string: "\(MW_CARDS_MINT_BASE_URL)mtw_card_\(type.rawValue).h264.mp4")
+        URL(string: "\(MYWALLET_CARDS_MINT_BASE_URL)mtw_card_\(type.rawValue).h264.mp4")
     }
 
     var posterURL: URL? {
-        URL(string: "\(MW_CARDS_MINT_BASE_URL)mtw_card_\(type.rawValue).avif")
+        URL(string: "\(MYWALLET_CARDS_MINT_BASE_URL)mtw_card_\(type.rawValue).avif")
     }
 
     @MainActor
@@ -51,6 +51,17 @@ struct MintCardTypeInfo: Identifiable, Sendable {
                 : UIColor(hex: "2A2C39")
         case .black:
             .white
+        }
+    }
+
+    /// The color of the lights that run around the discount notice, after the card's
+    var noticeRingColor: UIColor {
+        switch type {
+        case .standard: UIColor(hex: "5B82FF")
+        case .silver: UIColor(hex: "9EA2A9")
+        case .gold: UIColor(hex: "F0B13A")
+        case .platinum: UIColor(hex: "AAB6CC")
+        case .black: UIColor(hex: "FFFFFF")
         }
     }
 

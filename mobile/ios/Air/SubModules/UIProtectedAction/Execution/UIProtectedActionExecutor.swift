@@ -35,6 +35,7 @@ public enum UIProtectedActionExecutor: ProtectedActionExecuting {
         defer { executionSession.finish() }
         let authorizationUI = AuthorizationUI(
             fallbackAlertHost: viewController.navigationController ?? viewController,
+            presentsNotCommittedFeedback: action.confirmation.submissionPresentation.onAuthorized == nil,
             feedbackPresentation: feedbackPresentation
         )
         if let error = executionSession.configurationError {
@@ -119,6 +120,9 @@ public enum UIProtectedActionExecutor: ProtectedActionExecuting {
         authorizationUI: AuthorizationUI,
         executionSession: ExecutionSession
     ) async -> Outcome<Result> {
+        if submission.preventsRetry {
+            action.onSubmitted?()
+        }
         if let outcome = await SubmissionFeedbackHandler.handle(
             submission,
             authorizationUI: authorizationUI,

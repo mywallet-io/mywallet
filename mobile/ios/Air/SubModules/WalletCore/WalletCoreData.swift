@@ -65,6 +65,9 @@ public struct WalletCoreData {
         case accountDeleted(accountId: String)
         case savedAddressesChanged(accountId: String)
         case accountsReset
+        /// The app changed which wallets receive notifications without the user choosing them, as when the first token
+        /// selects the first wallets
+        case notificationAccountsChanged
         case stakingAccountData(MStakingData)
         case rawBalancesChanged(accountId: String)
         case assetsAndActivityDataUpdated
@@ -74,6 +77,7 @@ public struct WalletCoreData {
         case hideUnverifiedNftsChanged
         case hideNoCostTokensChanged
         case homeActivityVisibleItemsLimitChanged
+        case futuresActivityVisibleItemsLimitChanged
         case homeWalletVisibleTokensLimitChanged
         case cardBackgroundChanged(_ accountId: String, _ nft: ApiNft?)
         case accentColorNftChanged(_ accountId: String, _ nft: ApiNft?)
@@ -117,12 +121,14 @@ public struct WalletCoreData {
         case initialAccountActivities(ApiUpdate.InitialAccountActivities)
         case updateAccount(ApiUpdate.UpdateAccount)
         case updateAccountConfig(ApiUpdate.UpdateAccountConfig)
+        case updateWalletCard(ApiUpdate.UpdateWalletCard)
         case updateAccountBanners(ApiUpdate.UpdateAccountBanners)
         case updateAccountDomainData(ApiUpdate.UpdateAccountDomainData)
         case updateBalances(ApiUpdate.UpdateBalances)
         case updatePerpsPositions(ApiUpdate.UpdatePerpsPositions)
         case updatePerpsPositionsUnavailable(ApiUpdate.UpdatePerpsPositionsUnavailable)
         case updatePerpsAssets(ApiUpdate.UpdatePerpsAssets)
+        case updatePerpsPreviewPrice(accountId: String, assetId: String)
         case updatePerpsPrices(ApiUpdate.UpdatePerpsPrices)
         case perpsOperationUpdated(ApiUpdate.PerpsOperationUpdated)
         case updateOperations(ApiUpdate.UpdateOperations)
@@ -311,7 +317,7 @@ public struct WalletCoreData {
             }
         }
         await runDeferredStartupStep("nftStore") {
-            await NftStore.use(db: db, accountIds: accountIds)
+            await restoreNfts(db: db, accountIds: accountIds)
         }
         await runDeferredStartupStep("domains") {
             await DomainsStore.liveValue.use(db: db)
@@ -324,6 +330,18 @@ public struct WalletCoreData {
         }
         StartupTrace.mark("walletCoreData.startDeferred.end")
         StartupTrace.endInterval("walletCoreData.startDeferred", details: "result=done")
+    }
+
+    /// A card or refund that came while the app was closed is in the restored history, and a launch without a
+    /// connection brings no activities to find it in. A card found joins the NFTs, so they are restored first.
+    @MainActor static func restoreNfts(
+        db: any DatabaseWriter,
+        accountIds: Set<String>,
+        nftStore: _NftStore = NftStore,
+        activityStore: _ActivityStore = ActivityStore
+    ) async {
+        await nftStore.use(db: db, accountIds: accountIds)
+        await activityStore.applyMintedCardsFromRestoredActivities()
     }
 
     @MainActor private static func runDeferredStartupStep(_ name: String, operation: @MainActor () async -> Void) async {

@@ -1,8 +1,9 @@
-import type { ApiChain, ApiLedgerAccountInfo, ApiNetwork } from '../../api/types';
+import type { ApiChain, ApiLedgerAccountInfo, ApiNetwork, ApiNft } from '../../api/types';
 import type { LegacyAuthConfig } from '../../enclave';
 import type { Account, AccountSettings, AccountState, GlobalState, OpenableSection, UserToken } from '../types';
 import { ContentTab } from '../types';
 
+import { MYWALLET_CARDS_COLLECTION, TONCOIN } from '../../config';
 import { parseAccountId } from '../../util/account';
 import { isKeyCountGreater } from '../../util/isEmptyObject';
 import isViewAccount, { getIsViewAccountDisabled } from '../../util/isViewAccount';
@@ -27,6 +28,12 @@ export const selectNetworkAccountsMemoized = memoize(filterAccountsByNetwork);
 
 export function selectNetworkAccounts(global: GlobalState) {
   return selectNetworkAccountsMemoized(selectCurrentNetwork(global), global.accounts?.byId);
+}
+
+export function selectCanCaptureDesktopAttribution(global: GlobalState) {
+  return !global.currentAccountId && !global.currentTemporaryViewAccountId
+    && !global.accounts?.isLoading && !global.accounts?.error
+    && (!global.accounts || !isKeyCountGreater(global.accounts.byId, 0));
 }
 
 export function selectHasMultipleAccounts(global: GlobalState) {
@@ -264,9 +271,47 @@ export function selectVestingPartsReadyToUnfreeze(global: GlobalState, accountId
   }, [] as { id: number; partId: number }[]);
 }
 
+export function selectTestCardReturnExpiry(global: GlobalState, nft: ApiNft) {
+  const state = selectCurrentAccountState(global);
+  const config = state?.config?.testCardReturns;
+  if (!config || config.expiresAt <= Date.now() || !config.nftAddresses.includes(nft.address)) return undefined;
+
+  const card = state.nfts?.byAddress?.[nft.address];
+  if (!card || card.chain !== nft.chain || card.chain !== TONCOIN.chain
+    || card.collectionAddress !== MYWALLET_CARDS_COLLECTION || card.isOnSale) return undefined;
+
+  const accountId = selectCurrentAccountId(global);
+  const account = selectCurrentAccount(global);
+  const wallet = account?.byChain[nft.chain];
+  if (!accountId || parseAccountId(accountId).network !== 'mainnet' || selectCurrentNetwork(global) !== 'mainnet'
+    || !account || account.type === 'view' || selectIsCurrentAccountReadOnly(global)
+    || !wallet?.address || wallet.isMultisig || wallet.address !== config.ownerAddress
+    || wallet.address !== card.ownerAddress
+    || (wallet.extensionState?.hasUnknownExtension && !wallet.extensionState.isSignatureAllowed)) return undefined;
+
+  return config.expiresAt;
+}
+
 export function selectCurrentAccountNftByAddress(global: GlobalState, nftAddress: string) {
   const accountId = selectCurrentAccountId(global);
   return accountId ? selectAccountNftByAddress(global, accountId, nftAddress) : undefined;
+}
+
+// EVM NFT addresses do not name the chain, so the same address can belong to another chain's NFT
+export function selectCurrentAccountNftOnChain(global: GlobalState, chain: ApiChain, nftAddress: string) {
+  const nft = selectCurrentAccountNftByAddress(global, nftAddress);
+  return nft?.chain === chain ? nft : undefined;
+}
+
+/**
+ * Whether a freshly fetched NFT names the current account as its owner.
+ * The SDK gives the owner and the account address in the same form, so they compare as strings.
+ */
+export function selectIsFetchedNftOwnedByCurrentAccount(
+  global: GlobalState,
+  nft: Pick<ApiNft, 'chain' | 'ownerAddress'>,
+) {
+  return nft.ownerAddress === selectCurrentAccount(global)?.byChain[nft.chain]?.address;
 }
 
 export function selectAccountNftByAddress(global: GlobalState, accountId: string, nftAddress: string) {
@@ -311,6 +356,11 @@ function selectIsLegacyBiometricAuthEnabled(global: GlobalState): boolean {
     | undefined;
 
   return Boolean(legacyAuthConfig && legacyAuthConfig.kind !== 'password');
+}
+
+/** Whether a passcode set up next to biometrics can confirm in their place */
+export function selectHasPasscodeNextToBiometrics(global: GlobalState) {
+  return Boolean(global.authTypes?.includes('biometric') && global.authTypes.includes('passcode'));
 }
 
 export function selectIsBiometricAuthEnabled(global: GlobalState) {

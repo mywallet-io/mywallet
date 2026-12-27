@@ -10,7 +10,14 @@ import io.mywallet.app_air.uicomponents.widgets.WView
 class CardPressSurfaceView(context: Context) : WView(context) {
     private val projection = Matrix()
     private val inverse = Matrix()
+    private val touchInverse = Matrix()
     private val values = FloatArray(9)
+
+    /** Whether the subtree shows in perspective */
+    val isTilted: Boolean get() = !projection.isIdentity
+
+    /** Called after each change of the pose */
+    var onPoseChange: (() -> Unit)? = null
 
     init {
         // ViewGroup can bypass draw() for a container without its own background.
@@ -28,6 +35,7 @@ class CardPressSurfaceView(context: Context) : WView(context) {
         projection.setValues(values)
         projection.invert(inverse)
         invalidate()
+        onPoseChange?.invoke()
     }
 
     override fun draw(canvas: Canvas) {
@@ -44,10 +52,13 @@ class CardPressSurfaceView(context: Context) : WView(context) {
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (projection.isIdentity) return super.dispatchTouchEvent(event)
+        // A touch keeps the pose it went down on, as on iOS: the press tilts the card under a still finger, which
+        // would otherwise slide off a control near the corners, past its touch slop, and lose the tap
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) touchInverse.set(inverse)
+        if (touchInverse.isIdentity) return super.dispatchTouchEvent(event)
         val mapped = MotionEvent.obtain(event)
         return try {
-            mapped.transform(inverse)
+            mapped.transform(touchInverse)
             super.dispatchTouchEvent(mapped)
         } finally {
             mapped.recycle()

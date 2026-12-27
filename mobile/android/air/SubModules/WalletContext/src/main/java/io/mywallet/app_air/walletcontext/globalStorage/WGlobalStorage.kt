@@ -134,6 +134,8 @@ object WGlobalStorage {
     }
 
     private const val AUTH_TYPES = "authTypes"
+    private const val CARD_MINT_SUBMITTED_AT = "cardMintSubmittedAt"
+    private const val CARD_MINT_PRIOR_RESULT_IDS = "cardMintPriorResultIds"
     private const val AGENT_NEWS_NOTIFICATION_SETTINGS = "settings.agentNewsNotifications"
     private const val CURRENT_ACCOUNT_ID = "currentAccountId"
     private const val CURRENT_TEMPORARY_VIEW_ACCOUNT_ID = "currentTemporaryViewAccountId"
@@ -167,6 +169,7 @@ object WGlobalStorage {
     private const val AGENT_NEWS_READ_THROUGH = "settings.agentNewsReadThrough"
     private const val AGENT_NEWS_DIGESTS_READ_THROUGH = "settings.agentNewsDigestsReadThrough"
     private const val AGENT_THREAD_READ_STATE = "settings.agentThreadReadState"
+    private const val AGENT_SNOW_REQUESTS = "settings.agentSnowRequests"
     private const val AGENT_LIKED_TOAST_SHOWN = "settings.agentLikedToastShown"
     private const val AGENT_DISLIKED_TOAST_SHOWN = "settings.agentDislikedToastShown"
     private const val AGENT_SUPPORT_LIKED_TOAST_SHOWN = "settings.agentSupportLikedToastShown"
@@ -408,7 +411,8 @@ object WGlobalStorage {
             keys = arrayOf(
                 "accounts.byId",
                 "byAccountId",
-                "settings.byAccountId"
+                "settings.byAccountId",
+                AGENT_SNOW_REQUESTS
             ),
             persistInstantly = IGlobalStorageProvider.PERSIST_INSTANT
         )
@@ -446,6 +450,91 @@ object WGlobalStorage {
 
     fun getAssetsAndActivityData(accountId: String): JSONObject? =
         globalStorageProvider.getDict("$ASSETS_AND_ACTIVITY.$accountId")
+
+    fun getReserveKeyRegistration(accountId: String): JSONObject? =
+        globalStorageProvider.getDict("$ASSETS_AND_ACTIVITY.$accountId.reserveKeyRegistration")
+
+    fun rememberReserveKeyRegistration(
+        accountId: String,
+        address: String,
+        bodyHash: String,
+        txHash: String?,
+        preparedBodyHash: String? = null
+    ) {
+        val previous = getReserveKeyRegistration(accountId)
+        val isSameWallet = previous?.optString("address") == address
+        val isSameDraft = isSameWallet && previous.optString("bodyHash") == bodyHash
+        if (isSameWallet && previous.has("txHash")) return
+        if (txHash != null) {
+            // Only the final check of this unsent draft can substitute a verified legacy record.
+            if (!isSameWallet ||
+                previous.optString("bodyHash") != (preparedBodyHash ?: bodyHash)
+            ) {
+                return
+            }
+            if (!isSameDraft && previous.has("submittedAt")) return
+        } else if (isSameDraft) {
+            return
+        }
+        globalStorageProvider.set(
+            "$ASSETS_AND_ACTIVITY.$accountId.reserveKeyRegistration",
+            JSONObject().apply {
+                put("address", address)
+                put("bodyHash", bodyHash)
+                txHash?.let { put("txHash", it) }
+                // The chain answer carries no time, so the moment of sending stays as the date the record was added
+                previous?.optLong("submittedAt")?.takeIf { txHash != null && it > 0 }
+                    ?.let { put("submittedAt", it) }
+            },
+            IGlobalStorageProvider.PERSIST_INSTANT
+        )
+    }
+
+    enum class ReserveKeyStatus { NOT_PREPARED, PENDING, READY }
+
+    fun getReserveKeyStatus(accountId: String): ReserveKeyStatus {
+        val registration = getReserveKeyRegistration(accountId)
+        return when {
+            registration == null -> ReserveKeyStatus.NOT_PREPARED
+            registration.has("txHash") -> ReserveKeyStatus.READY
+            registration.has("submittedAt") -> ReserveKeyStatus.PENDING
+            else -> ReserveKeyStatus.NOT_PREPARED
+        }
+    }
+
+    fun getReserveKeySubmittedAt(accountId: String): Long? = getReserveKeyRegistration(accountId)
+        ?.takeIf { it.has("submittedAt") && !it.has("txHash") }
+        ?.optLong("submittedAt")
+
+    /** The submission time belongs to the stored draft with [bodyHash], never to a confirmed record */
+    fun markReserveKeySubmitted(accountId: String, bodyHash: String) {
+        val registration = getReserveKeyRegistration(accountId) ?: return
+        if (registration.optString("bodyHash") != bodyHash || registration.has("txHash")) return
+        globalStorageProvider.set(
+            "$ASSETS_AND_ACTIVITY.$accountId.reserveKeyRegistration",
+            JSONObject().apply {
+                put("address", registration.optString("address"))
+                put("bodyHash", bodyHash)
+                put("submittedAt", System.currentTimeMillis())
+            },
+            IGlobalStorageProvider.PERSIST_INSTANT
+        )
+    }
+
+    // A late answer of an earlier attempt must not clear another record stored under this account id
+    fun clearReserveKeySubmission(accountId: String, bodyHash: String) {
+        val registration = getReserveKeyRegistration(accountId) ?: return
+        if (registration.optString("bodyHash") != bodyHash) return
+        if (registration.has("txHash") || !registration.has("submittedAt")) return
+        globalStorageProvider.set(
+            "$ASSETS_AND_ACTIVITY.$accountId.reserveKeyRegistration",
+            JSONObject().apply {
+                put("address", registration.optString("address"))
+                put("bodyHash", registration.optString("bodyHash"))
+            },
+            IGlobalStorageProvider.PERSIST_INSTANT
+        )
+    }
 
     fun getDismissedHomeBannerIds(accountId: String): Set<String> {
         val ids = globalStorageProvider.getArray(
@@ -826,6 +915,17 @@ object WGlobalStorage {
         )
     }
 
+    /** When the user began and stopped the snow of each Agent chat, as `AgentSnowRequests` encodes it */
+    fun getAgentSnowRequests(): String? = globalStorageProvider.getString(AGENT_SNOW_REQUESTS)
+
+    fun setAgentSnowRequests(value: String) {
+        globalStorageProvider.set(
+            AGENT_SNOW_REQUESTS,
+            value,
+            IGlobalStorageProvider.PERSIST_NORMAL
+        )
+    }
+
     /** Whether a chat with support has shown that support never asks for the recovery phrase or keys */
     fun getIsAgentSupportSafetyNoticeShown(): Boolean =
         globalStorageProvider.getBool(AGENT_SUPPORT_SAFETY_NOTICE_SHOWN) == true
@@ -1025,8 +1125,8 @@ object WGlobalStorage {
         )
     }
 
-    fun getIsTokenChartExpanded(default: Boolean = false): Boolean =
-        globalStorageProvider.getBool(IS_TOKEN_CHART_EXPANDED) ?: default
+    fun getIsTokenChartExpanded(): Boolean =
+        globalStorageProvider.getBool(IS_TOKEN_CHART_EXPANDED) ?: false
 
     fun setIsTokenChartExpanded(isExpanded: Boolean) {
         globalStorageProvider.set(
@@ -1036,8 +1136,8 @@ object WGlobalStorage {
         )
     }
 
-    fun getIsTokenInfoExpanded(default: Boolean = true): Boolean =
-        globalStorageProvider.getBool(IS_TOKEN_INFO_EXPANDED) ?: default
+    fun getIsTokenInfoExpanded(): Boolean =
+        globalStorageProvider.getBool(IS_TOKEN_INFO_EXPANDED) ?: true
 
     fun setIsTokenInfoExpanded(isExpanded: Boolean) {
         globalStorageProvider.set(
@@ -1061,12 +1161,32 @@ object WGlobalStorage {
     fun getCardBackgroundNft(accountId: String): JSONObject? =
         globalStorageProvider.getDict("settings.byAccountId.$accountId.cardBackgroundNft")
 
+    fun getPublicCard(accountId: String): JSONObject? =
+        globalStorageProvider.getDict("settings.byAccountId.$accountId.publicCard")
+
+    fun setPublicCard(accountId: String, nft: JSONObject?) = globalStorageProvider.set(
+        "settings.byAccountId.$accountId.publicCard",
+        nft,
+        IGlobalStorageProvider.PERSIST_INSTANT
+    )
+
     fun getCardBackgroundNftAddress(accountId: String): String? =
         globalStorageProvider.getString("settings.byAccountId.$accountId.cardBackgroundNft.address")
 
     fun setCardBackgroundNft(accountId: String, nft: JSONObject?) = globalStorageProvider.set(
         "settings.byAccountId.$accountId.cardBackgroundNft",
         nft,
+        IGlobalStorageProvider.PERSIST_INSTANT
+    )
+
+    // The TON address whose card choice is synced, including a reset. It is known at the next start
+    // before the server answers.
+    fun getSyncedCardOwner(accountId: String): String? =
+        globalStorageProvider.getString("settings.byAccountId.$accountId.syncedCardOwner")
+
+    fun setSyncedCardOwner(accountId: String, ownerAddress: String?) = globalStorageProvider.set(
+        "settings.byAccountId.$accountId.syncedCardOwner",
+        ownerAddress,
         IGlobalStorageProvider.PERSIST_INSTANT
     )
 
@@ -1082,7 +1202,10 @@ object WGlobalStorage {
         )
     }
 
-    fun getOwnedMwCardAddresses(accountId: String): Set<String> {
+    fun hasMyWalletCardInventory(accountId: String): Boolean =
+        globalStorageProvider.contains("byAccountId.$accountId.nfts.ownedMwCardAddresses")
+
+    fun getOwnedMyWalletCardAddresses(accountId: String): Set<String> {
         val arr = globalStorageProvider.getArray(
             "byAccountId.$accountId.nfts.ownedMwCardAddresses"
         ) ?: return emptySet()
@@ -1093,7 +1216,7 @@ object WGlobalStorage {
         return result
     }
 
-    fun setOwnedMwCardAddresses(accountId: String, addresses: Collection<String>) {
+    fun setOwnedMyWalletCardAddresses(accountId: String, addresses: Collection<String>) {
         val array = JSONArray()
         addresses.forEach { array.put(it) }
         globalStorageProvider.set(
@@ -1227,6 +1350,52 @@ object WGlobalStorage {
         IGlobalStorageProvider.PERSIST_INSTANT
     )
 
+    var notificationOffersEnabled: Boolean
+        get() = globalStorageProvider.getBool("pushNotifications.offers") == true
+        set(
+            value
+        ) = globalStorageProvider.set(
+            "pushNotifications.offers",
+            value,
+            IGlobalStorageProvider.PERSIST_INSTANT
+        )
+
+    var supportRepliesEnabled: Boolean
+        get() = globalStorageProvider.getBool("pushNotifications.supportReplies") != false
+        set(
+            value
+        ) = globalStorageProvider.set(
+            "pushNotifications.supportReplies",
+            value,
+            IGlobalStorageProvider.PERSIST_INSTANT
+        )
+
+    fun isWalletNotificationEnabled(accountId: String, group: String) =
+        globalStorageProvider.getBool("byAccountId.$accountId.notifications.$group") != false
+
+    fun setWalletNotificationEnabled(accountId: String, group: String, enabled: Boolean) {
+        globalStorageProvider.set(
+            "byAccountId.$accountId.notifications.$group",
+            enabled,
+            IGlobalStorageProvider.PERSIST_INSTANT
+        )
+    }
+
+    var pausedNotificationAccounts: List<String>
+        get() {
+            val ids =
+                globalStorageProvider.getArray("pushNotifications.pausedAccounts")
+                    ?: return emptyList()
+            return List(ids.length()) { ids.getString(it) }
+        }
+        set(
+            value
+        ) = globalStorageProvider.set(
+            "pushNotifications.pausedAccounts",
+            JSONArray(value),
+            IGlobalStorageProvider.PERSIST_INSTANT
+        )
+
     fun setPushNotificationAccounts(enabledAccounts: List<String>) = globalStorageProvider.set(
         PUSH_NOTIFICATIONS_ENABLED_ACCOUNTS,
         JSONArray(enabledAccounts),
@@ -1247,6 +1416,9 @@ object WGlobalStorage {
     }
 
     fun removePushNotificationAccount(accountId: String) {
+        if (accountId in pausedNotificationAccounts) {
+            pausedNotificationAccounts = pausedNotificationAccounts - accountId
+        }
         val currentAccounts = getPushNotificationsEnabledAccounts() ?: return
         globalStorageProvider.set(
             PUSH_NOTIFICATIONS_ENABLED_ACCOUNTS,
@@ -1359,9 +1531,11 @@ object WGlobalStorage {
         }
     }
 
+    /** The choices of how many activities Home and Futures list before Show All, as on iOS */
+    val ACTIVITIES_TOP_LIMITS = listOf(1, 3, 5, 10, 30)
+
     fun setHomeActivitiesTopLimit(accountId: String, limit: Int) {
-        val safeLimit =
-            if (HOME_ASSETS_LIMIT_ALLOWED.contains(limit)) limit else HOME_ASSETS_LIMIT_DEFAULT
+        val safeLimit = if (limit in ACTIVITIES_TOP_LIMITS) limit else HOME_ASSETS_LIMIT_DEFAULT
         globalStorageProvider.set(
             "byAccountId.$accountId.activities.homeTopLimit",
             safeLimit,
@@ -1373,12 +1547,25 @@ object WGlobalStorage {
         val current =
             globalStorageProvider.getInt("byAccountId.$accountId.activities.homeTopLimit")
                 ?: return HOME_ASSETS_LIMIT_DEFAULT
-        return if (HOME_ASSETS_LIMIT_ALLOWED.contains(current)) {
-            current
-        } else {
-            HOME_ASSETS_LIMIT_DEFAULT
-        }
+        return if (current in ACTIVITIES_TOP_LIMITS) current else HOME_ASSETS_LIMIT_DEFAULT
     }
+
+    private const val FUTURES_ACTIVITIES_LIMIT_DEFAULT = 3
+
+    fun setFuturesActivitiesTopLimit(accountId: String, limit: Int) {
+        val safeLimit = limit.takeIf { it in ACTIVITIES_TOP_LIMITS }
+            ?: FUTURES_ACTIVITIES_LIMIT_DEFAULT
+        globalStorageProvider.set(
+            "byAccountId.$accountId.activities.futuresTopLimit",
+            safeLimit,
+            IGlobalStorageProvider.PERSIST_INSTANT
+        )
+    }
+
+    fun getFuturesActivitiesTopLimit(accountId: String): Int =
+        globalStorageProvider.getInt("byAccountId.$accountId.activities.futuresTopLimit")
+            ?.takeIf { it in ACTIVITIES_TOP_LIMITS }
+            ?: FUTURES_ACTIVITIES_LIMIT_DEFAULT
 
     fun setWasTelegramGiftsAutoAdded(accountId: String, value: Boolean) {
         globalStorageProvider.set(
@@ -1453,14 +1640,71 @@ object WGlobalStorage {
         return resolved
     }
 
+    fun getTestCardReturns(accountId: String): JSONObject? =
+        globalStorageProvider.getDict("byAccountId.$accountId.config.testCardReturns")
+
     fun getCardsInfo(accountId: String): JSONObject? =
         globalStorageProvider.getDict("byAccountId.$accountId.config.cardsInfo")
+
+    /**
+     * When the payment for a card being minted was sent, in ms, kept until the card or a refund comes. The key is that
+     * of the account state of the web app, which owns this storage.
+     */
+    fun getCardMintSubmittedAt(accountId: String): Long? =
+        // The storage reads no long by key, and the account state is read without a copy
+        globalStorageProvider.getDict("byAccountId.$accountId")
+            ?.optLong(CARD_MINT_SUBMITTED_AT)
+            ?.takeIf { it > 0 }
+
+    /**
+     * The ids and external message hashes of the activities that cannot end the card mint, as they came before its
+     * payment. One flat list, as the web app keeps it in the same account state, so the two can take over each other's
+     * mint.
+     */
+    fun getCardMintPriorResultIds(accountId: String): Set<String> {
+        val ids = globalStorageProvider.getDict("byAccountId.$accountId")
+            ?.optJSONArray(CARD_MINT_PRIOR_RESULT_IDS)
+            ?: return emptySet()
+        return (0 until ids.length()).mapNotNullTo(HashSet()) { index ->
+            ids.optString(index).takeIf { it.isNotEmpty() }
+        }
+    }
+
+    fun setCardMintSubmission(
+        accountId: String,
+        submittedAt: Long?,
+        priorResultIds: Collection<String>
+    ) {
+        val submittedAtKey = "byAccountId.$accountId.$CARD_MINT_SUBMITTED_AT"
+        val priorResultIdsKey = "byAccountId.$accountId.$CARD_MINT_PRIOR_RESULT_IDS"
+        if (submittedAt == null) {
+            globalStorageProvider.remove(
+                arrayOf(submittedAtKey, priorResultIdsKey),
+                IGlobalStorageProvider.PERSIST_INSTANT
+            )
+        } else {
+            globalStorageProvider.set(
+                mapOf(
+                    submittedAtKey to submittedAt,
+                    priorResultIdsKey to JSONArray(priorResultIds)
+                ),
+                IGlobalStorageProvider.PERSIST_INSTANT
+            )
+        }
+    }
 
     fun getActivePromotion(accountId: String): JSONObject? =
         globalStorageProvider.getDict("byAccountId.$accountId.config.activePromotion")
 
     fun getAccountConfigIsMfaEnabled(accountId: String): Boolean =
         globalStorageProvider.getBool("byAccountId.$accountId.config.isMfaEnabled") == true
+
+    /**
+     * Whether a wallet short of TON may pay for a card gaslessly, with the network fee taken in the payment token.
+     * A switch for the mint alone, on top of the token's own gasless support. Absent means no.
+     */
+    fun getAccountConfigIsMintGaslessEnabled(accountId: String): Boolean =
+        globalStorageProvider.getBool("byAccountId.$accountId.config.isMintGaslessEnabled") == true
 
     fun isMultichain(accountId: String): Boolean =
         globalStorageProvider.keysIn("accounts.byId.$accountId.byChain").size > 1
@@ -2421,7 +2665,7 @@ object WGlobalStorage {
 
     fun getSuggestedName(network: MBlockchainNetwork, type: String): String {
         val baseNameKey = when (type) {
-            "mnemonic" -> if (ApplicationContextHolder.isGramApp) "Wallet" else "My Wallet"
+            "mnemonic" -> if (ApplicationContextHolder.isGramWallet) "Wallet" else "My Wallet"
             "hardware" -> "Ledger"
             else -> "Wallet"
         }
