@@ -51,8 +51,32 @@ import { getIsAccountSwitchCurrent, switchAccount } from './auth';
 // no check may replace it. A closed form is here too, as its last check clears `isLoading`.
 const FORM_STATES = new Set([TransferState.None, TransferState.Initial, TransferState.SelectAccount]);
 
-// The token and NFT fee checks share `isLoading`, so only the newest check may clear it
-let activeFeeRequestId = 0;
+type NftCheck = { accountId: string; draft: GlobalState['currentTransfer'] };
+
+// Fee previews and NFT confirmation share `isLoading`. Only the latest check may clear it.
+let activeDraftCheckId = 0;
+let pendingNftCheck: NftCheck | undefined;
+
+function startDraftCheck(check?: NftCheck) {
+  pendingNftCheck = check;
+  return ++activeDraftCheckId;
+}
+
+function matchesNftRequest(
+  draft: GlobalState['currentTransfer'],
+  request: Pick<GlobalState['currentTransfer'], 'nfts' | 'toAddress' | 'comment'>,
+  isBurn = false,
+) {
+  return Boolean(draft.nfts?.length && request.nfts && isSameNftSelection(draft.nfts, request.nfts))
+    && (isBurn || draft.toAddress === request.toAddress)
+    && (isBurn || (draft.comment ?? '') === (request.comment ?? ''));
+}
+
+function isSameNftDraft(current: GlobalState['currentTransfer'], draft: GlobalState['currentTransfer']) {
+  return current.startId === draft.startId
+    && current.shouldEncrypt === draft.shouldEncrypt && current.tokenId === draft.tokenId
+    && matchesNftRequest(current, draft);
+}
 
 addActionHandler('switchTransferAccount', async (global, actions, { accountId }) => {
   if (accountId === selectCurrentAccountId(global)) {
@@ -109,7 +133,12 @@ addActionHandler('submitTransferInitial', async (global, actions, payload) => {
 
   const currentAccountId = selectCurrentAccountId(global)!;
   const isNftTransfer = Boolean(nfts?.length);
-  const { startId } = global.currentTransfer;
+  const draft = global.currentTransfer;
+  const { startId } = draft;
+  if (isNftTransfer && (!currentAccountId || draft.state !== TransferState.Initial
+    || !matchesNftRequest(draft, payload, isNftBurn))) {
+    return;
+  }
 
   setGlobal(updateCurrentTransferLoading(global, true));
 
@@ -117,15 +146,23 @@ addActionHandler('submitTransferInitial', async (global, actions, payload) => {
 
   if (isNftTransfer) {
     const chain = nfts?.[0]?.chain || DEFAULT_CHAIN;
+    const check = { accountId: currentAccountId, draft };
+    const requestId = startDraftCheck(check);
+    try {
+      result = await callApi('checkNftTransferDraft', chain, {
+        accountId: currentAccountId,
+        nfts,
+        toAddress,
+        comment,
+        isNftBurn,
+      });
+    } finally {
+      if (pendingNftCheck === check) pendingNftCheck = undefined;
+    }
 
-    result = await callApi('checkNftTransferDraft', chain, {
-      accountId: currentAccountId,
-      nfts,
-      toAddress,
-      comment,
-      isNftBurn,
-    });
+    if (requestId !== activeDraftCheckId) return;
   } else {
+    if (pendingNftCheck) startDraftCheck();
     const { tokenAddress, chain } = selectToken(global, tokenId);
     result = await callApi('checkTransactionDraft', chain, {
       accountId: currentAccountId,
@@ -140,7 +177,16 @@ addActionHandler('submitTransferInitial', async (global, actions, payload) => {
 
   global = getGlobal();
   // The result opens Confirm, so it is for the form that asked for it alone, while that form is open
-  if (global.currentTransfer.startId !== startId || global.currentTransfer.state === TransferState.None) {
+  if (global.currentTransfer.startId !== startId) return;
+
+  if (isNftTransfer) {
+    if (selectCurrentAccountId(global) !== currentAccountId || !isFormState(global)) return;
+    // The account picker leaves the form open for fee estimates, but must not advance to Confirm.
+    if (global.currentTransfer.state !== TransferState.Initial || !isSameNftDraft(global.currentTransfer, draft)) {
+      if (global.currentTransfer.isLoading) setGlobal(updateCurrentTransferLoading(global, false));
+      return;
+    }
+  } else if (global.currentTransfer.state === TransferState.None) {
     return;
   }
 
@@ -182,7 +228,7 @@ addActionHandler('fetchTransferFee', async (global, actions, payload) => {
   // The form delays the check, so Confirm can open first
   if (!isFormState(global)) return;
 
-  const requestId = ++activeFeeRequestId;
+  const requestId = startDraftCheck();
   global = updateCurrentTransfer(global, { isLoading: true, error: undefined });
   setGlobal(global);
 
@@ -204,7 +250,7 @@ addActionHandler('fetchTransferFee', async (global, actions, payload) => {
   });
 
   global = getGlobal();
-  if (requestId !== activeFeeRequestId || !isFormState(global)) {
+  if (requestId !== activeDraftCheckId || !isFormState(global)) {
     return;
   }
 
@@ -260,34 +306,41 @@ addActionHandler('fetchTransferFee', async (global, actions, payload) => {
 
 addActionHandler('fetchNftFee', async (global, actions, payload) => {
   const { toAddress, nfts, comment } = payload;
-  if (!isFormState(global)) return;
+  const accountId = selectCurrentAccountId(global);
+  const draft = global.currentTransfer;
+  if (!isFormState(global) || draft.state === TransferState.None) return;
 
-  const requestId = ++activeFeeRequestId;
+  // A debounced preview can start after submit. It must not supersede confirmation of the same draft.
+  if (!accountId || !matchesNftRequest(draft, payload)
+    || (pendingNftCheck?.accountId === accountId && isSameNftDraft(draft, pendingNftCheck.draft))) {
+    return;
+  }
+
+  const requestId = startDraftCheck();
   global = updateCurrentTransfer(global, { isLoading: true, error: undefined });
   setGlobal(global);
 
   const chain = nfts?.[0]?.chain || DEFAULT_CHAIN;
 
   const result = await callApi('checkNftTransferDraft', chain, {
-    accountId: selectCurrentAccountId(global)!,
+    accountId,
     nfts,
     toAddress,
     comment: getNftTransferComment(chain, comment),
   });
 
   global = getGlobal();
-  if (requestId !== activeFeeRequestId || !isFormState(global)) {
+  if (requestId !== activeDraftCheckId || !isFormState(global)
+    || selectCurrentAccountId(global) !== accountId || global.currentTransfer.startId !== draft.startId) {
+    return;
+  }
+  if (global.currentTransfer.state === TransferState.None) {
+    if (global.currentTransfer.isLoading) setGlobal(updateCurrentTransferLoading(global, false));
     return;
   }
 
   global = updateCurrentTransfer(global, { isLoading: false });
-  // The user has switched to a token transfer, selected other collectibles or entered a new address
-  // before the result arrived
-  if (
-    !global.currentTransfer.nfts?.length
-    || !isSameNftSelection(global.currentTransfer.nfts, nfts)
-    || global.currentTransfer.toAddress !== toAddress
-  ) {
+  if (!isSameNftDraft(global.currentTransfer, draft)) {
     setGlobal(global);
     return;
   }

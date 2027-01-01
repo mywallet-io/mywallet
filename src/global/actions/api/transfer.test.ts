@@ -66,6 +66,7 @@ function buildGlobal(balance: bigint | undefined, nfts = [NFT]): GlobalState {
     currentAccountId: ACCOUNT_ID,
     currentTransfer: {
       ...INITIAL_STATE.currentTransfer,
+      state: TransferState.Initial,
       tokenId: SOLANA.tokenId,
       toAddress: TO_ADDRESS,
       amount: AMOUNT,
@@ -421,7 +422,224 @@ describe('actions/api/transfer', () => {
     store = { ...store, currentTransfer: { ...store.currentTransfer, ...update } };
   }
 
+  describe('NFT draft confirmation', () => {
+    const success = { resolvedAddress: TO_ADDRESS, explainedFee: EXPLAINED_FEE };
+    const payload = { tokenId: SOLANA.tokenId, toAddress: TO_ADDRESS, amount: 0n, nfts: [NFT] };
+
+    beforeEach(() => {
+      store = buildGlobal(100_000_000n);
+      changeCurrentTransfer({ startId: 1 });
+    });
+
+    function submit() {
+      return submitTransferInitial(store, { showError }, payload);
+    }
+
+    it.each([
+      { toAddress: 'previous-address' },
+      { comment: 'previous comment' },
+      { nfts: [{ ...NFT, address: 'previous-selection' }] },
+    ])('skips a queued request with obsolete inputs %o', async (previous) => {
+      const current = store;
+      const calls = jest.mocked(callApi).mock.calls.length;
+      await submitTransferInitial(store, { showError }, { ...payload, ...previous });
+      await fetchNftFee(store, { showError }, { ...payload, ...previous });
+
+      expect(store).toBe(current);
+      expect(callApi).toHaveBeenCalledTimes(calls);
+    });
+
+    it('allows the burn placeholder for the current selection', async () => {
+      changeCurrentTransfer({ toAddress: undefined });
+      jest.mocked(callApi).mockResolvedValueOnce(success as never);
+      await submitTransferInitial(store, { showError }, {
+        ...payload, isNftBurn: true, toAddress: 'placeholder_address',
+      });
+
+      expect(store.currentTransfer).toMatchObject({ state: TransferState.Confirm, isNftBurn: true });
+    });
+
+    it('confirms the same collectibles after a metadata refresh', async () => {
+      const resolve = mockPendingCheck();
+      const check = submit();
+      changeCurrentTransfer({ nfts: [{ ...NFT, name: 'Updated name' }] });
+      resolve(success);
+      await check;
+
+      expect(store.currentTransfer).toMatchObject({
+        state: TransferState.Confirm, resolvedAddress: TO_ADDRESS, isLoading: false,
+      });
+    });
+
+    it.each<TransferChange>([
+      { change: 'edited the recipient', update: { toAddress: 'new-address' } },
+      { change: 'edited the comment', update: { comment: 'Updated' } },
+      { change: 'changed encryption', update: { shouldEncrypt: true } },
+      { change: 'changed the token', update: { tokenId: TONCOIN.tokenId } },
+      { change: 'changed the NFT', update: { nfts: [{ ...NFT, address: 'another' }] } },
+      { change: 'changed the chain', update: { nfts: [{ ...NFT, chain: 'ton' }] } },
+      { change: 'cleared the selection', update: { nfts: undefined } },
+    ])('discards the result when the user has $change', async ({ update }) => {
+      const resolve = mockPendingCheck();
+      const check = submit();
+      changeCurrentTransfer(update);
+      const edited = store.currentTransfer;
+      resolve(success);
+      await check;
+
+      expect(store.currentTransfer).toEqual({ ...edited, isLoading: false });
+    });
+
+    it.each(['confirmation', 'fee preview'])('ignores a late %s after an account switch', async (kind) => {
+      const resolve = mockPendingCheck();
+      const check = kind === 'confirmation' ? submit() : fetchNftFee(store, { showError }, payload);
+      store = { ...store, currentAccountId: 'other-mainnet' };
+      const current = store;
+      resolve(kind === 'confirmation' ? success : STALE_RESULT);
+      await check;
+
+      expect(store).toBe(current);
+      expect(showError).not.toHaveBeenCalled();
+    });
+
+    it.each(['confirmation', 'fee preview'])('keeps waiting when an older %s fails', async (kind) => {
+      const resolveOld = mockPendingCheck();
+      const resolveNew = mockPendingCheck();
+      const older = kind === 'confirmation' ? submit() : fetchNftFee(store, { showError }, payload);
+      const newer = submit();
+      resolveOld(STALE_RESULT);
+      await older;
+
+      expect(store.currentTransfer).toMatchObject({ state: TransferState.Initial, isLoading: true });
+      expect(store.currentTransfer.explainedFee).toBeUndefined();
+      expect(showError).not.toHaveBeenCalled();
+
+      resolveNew(success);
+      await newer;
+      expect(store.currentTransfer).toMatchObject({ state: TransferState.Confirm, isLoading: false });
+    });
+
+    it('does not confirm an older success after the latest check failed', async () => {
+      const resolveOld = mockPendingCheck();
+      const resolveNew = mockPendingCheck();
+      const older = submit();
+      const newer = submit();
+      resolveNew(STALE_RESULT);
+      await newer;
+      expect(showError).toHaveBeenCalledTimes(1);
+      const current = store;
+      resolveOld(success);
+      await older;
+
+      expect(store).toBe(current);
+      expect(store.currentTransfer.state).toBe(TransferState.Initial);
+    });
+
+    it('ignores a debounced preview during and after confirmation', async () => {
+      const resolve = mockPendingCheck();
+      const check = submit();
+      const calls = jest.mocked(callApi).mock.calls.length;
+      await fetchNftFee(store, { showError }, payload);
+      expect(store.currentTransfer.isLoading).toBe(true);
+      resolve(success);
+      await check;
+      await fetchNftFee(store, { showError }, payload);
+
+      expect(callApi).toHaveBeenCalledTimes(calls);
+      expect(store.currentTransfer).toMatchObject({ state: TransferState.Confirm, isLoading: false });
+    });
+
+    it('does not open Confirm over the account picker or let a delayed preview replace the check', async () => {
+      const resolve = mockPendingCheck();
+      const check = submit();
+      changeCurrentTransfer({ state: TransferState.SelectAccount });
+      const calls = jest.mocked(callApi).mock.calls.length;
+      await fetchNftFee(store, { showError }, payload);
+      expect(callApi).toHaveBeenCalledTimes(calls);
+
+      resolve(success);
+      await check;
+      expect(store.currentTransfer).toMatchObject({ state: TransferState.SelectAccount, isLoading: false });
+      expect(store.currentTransfer.resolvedAddress).toBeUndefined();
+      expect(showError).not.toHaveBeenCalled();
+    });
+
+    it('keeps the fee estimate when the account picker closes without switching accounts', async () => {
+      changeCurrentTransfer({ state: TransferState.SelectAccount });
+      const resolve = mockPendingCheck();
+      const check = fetchNftFee(store, { showError }, payload);
+      changeCurrentTransfer({ state: TransferState.Initial });
+      resolve(success);
+      await check;
+
+      expect(store.currentTransfer).toMatchObject({
+        state: TransferState.Initial, isLoading: false, explainedFee: EXPLAINED_FEE,
+      });
+    });
+
+    it.each(['confirmation', 'fee preview'])('only clears loading after closing during a %s', async (kind) => {
+      const resolve = mockPendingCheck();
+      const check = kind === 'confirmation' ? submit() : fetchNftFee(store, { showError }, payload);
+      await cancelTransfer(store, {}, { shouldReset: false });
+      const closed = store.currentTransfer;
+      resolve(STALE_RESULT);
+      await check;
+
+      expect(store.currentTransfer).toEqual({ ...closed, state: TransferState.None, isLoading: false });
+      expect(showError).not.toHaveBeenCalled();
+    });
+
+    it('does not stop a token check that replaced an NFT check', async () => {
+      const resolveOld = mockPendingCheck();
+      const resolveNew = mockPendingCheck();
+      const older = submit();
+      changeCurrentTransfer({ nfts: undefined });
+      const newer = submitTransferInitial(store, { showError }, { ...payload, nfts: undefined, amount: AMOUNT });
+      const current = store;
+      resolveOld(success);
+      await older;
+      expect(store).toBe(current);
+      expect(store.currentTransfer.isLoading).toBe(true);
+
+      resolveNew(success);
+      await newer;
+      expect(store.currentTransfer).toMatchObject({ state: TransferState.Confirm, isLoading: false });
+    });
+
+    it('leaves a newer fee preview loading after the recipient changes', async () => {
+      const resolveOld = mockPendingCheck();
+      const resolveNew = mockPendingCheck();
+      const older = submit();
+      const toAddress = 'new-address';
+      changeCurrentTransfer({ toAddress });
+      const newer = fetchNftFee(store, { showError }, { ...payload, toAddress });
+      resolveOld(success);
+      await older;
+      expect(store.currentTransfer).toMatchObject({ state: TransferState.Initial, isLoading: true, toAddress });
+
+      resolveNew({ explainedFee: EXPLAINED_FEE });
+      await newer;
+      expect(store.currentTransfer).toMatchObject({ isLoading: false, explainedFee: EXPLAINED_FEE });
+    });
+  });
+
   describe('fetchNftFee', () => {
+    it.each<TransferChange>([
+      { change: 'closed the form', update: { state: TransferState.None } },
+      { change: 'reopened the same draft', update: { startId: 2 } },
+    ])('leaves the transfer untouched when the user has $change', async ({ update }) => {
+      store = buildGlobal(10_000_000n);
+      const resolve = mockPendingCheck();
+      const check = fetchNftFee(store, { showError }, { toAddress: TO_ADDRESS, nfts: [NFT] });
+      changeCurrentTransfer({ ...update, isLoading: false });
+      const current = store;
+      resolve(STALE_RESULT);
+      await check;
+
+      expect(store).toBe(current);
+      expect(showError).not.toHaveBeenCalled();
+    });
+
     async function run(balance: bigint | undefined, result: ApiCheckTransactionDraftResult | undefined) {
       store = buildGlobal(balance);
       jest.mocked(callApi).mockResolvedValue(result);
@@ -477,6 +695,7 @@ describe('actions/api/transfer', () => {
 
     it.each<TransferChange>([
       { change: 'entered a new address', update: { toAddress: 'new-address' } },
+      { change: 'edited the NFT comment', update: { comment: 'Updated' } },
       { change: 'switched to a token transfer', update: { nfts: undefined } },
       { change: 'added a collectible', update: { nfts: [NFT, { ...NFT, address: 'other-nft-address' }] } },
       { change: 'selected another collectible', update: { nfts: [{ ...NFT, address: 'other-nft-address' }] } },
