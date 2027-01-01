@@ -1,3 +1,4 @@
+import type { TeactNode } from '../../../../lib/teact/teact';
 import React, { memo, useRef } from '../../../../lib/teact/teact';
 import { getActions, withGlobal } from '../../../../global';
 
@@ -15,9 +16,10 @@ import {
   selectCurrentAccountId,
   selectCurrentAccountPerps,
   selectCurrentAccountSettings,
-  selectIsPerpsWalletBlockVisible,
+  selectIsPerpsWalletBlockReading,
   selectPerpsMarketAssetsById,
   selectPerpsPositionsTitle,
+  selectShouldLoadPerpsOnce,
 } from '../../../../global/selectors';
 import buildClassName from '../../../../util/buildClassName';
 import getTestId from '../../../../util/getTestId';
@@ -68,8 +70,8 @@ interface StateProps {
   /** Absent until the first snapshot loads */
   perpsPositions?: ApiPerpsAccountPosition[];
   perpsAssetsById?: Record<string, ApiPerpsMarketAsset>;
-  isPerpsBlockVisible: boolean;
-  isPerpsSnapshotLoadFailed?: true;
+  isPerpsBlockReading: boolean;
+  shouldLoadPerpsOnce: boolean;
   addonPositionCount: number;
   positionsTitleKey: string;
   addonCellCaption: string;
@@ -88,8 +90,8 @@ function LandscapeWalletOverview({
   isCollectibleCellVisible,
   perpsPositions,
   perpsAssetsById,
-  isPerpsBlockVisible,
-  isPerpsSnapshotLoadFailed,
+  isPerpsBlockReading,
+  shouldLoadPerpsOnce,
   addonPositionCount,
   positionsTitleKey,
   addonCellCaption,
@@ -103,10 +105,8 @@ function LandscapeWalletOverview({
   const rowRef = useRef<HTMLDivElement>();
   const rowContainerRef = useRef<HTMLDivElement>();
   const perpsPositionsCount = useCataloguePositions(perpsPositions, perpsAssetsById)?.length;
-  const hasMorePositions = (perpsPositionsCount ?? 0) > POSITIONS_PREVIEW_LIMIT;
 
-  // A failed load keeps polling, so a position opened on another device still shows up
-  usePerpsSnapshotPolling(isPerpsBlockVisible, !perpsPositionsCount && !isPerpsSnapshotLoadFailed);
+  usePerpsSnapshotPolling(isPerpsBlockReading, shouldLoadPerpsOnce);
 
   const {
     items: nftCollectionItems,
@@ -227,17 +227,7 @@ function LandscapeWalletOverview({
             </OverviewCell>
           )}
           {isPositionsCellVisible && (
-            <OverviewCell
-              caption={lang(positionsTitleKey)}
-              showAllLabel={lang('Show All Positions')}
-              showAllIcon="positions"
-              showAllAmount={perpsPositionsCount}
-              size={overviewCellSize}
-              isStretched={shouldStretchCell}
-              onShowAllClick={hasMorePositions ? handleShowAllPositions : undefined}
-            >
-              <PositionList limit={POSITIONS_PREVIEW_LIMIT} />
-            </OverviewCell>
+            <PositionList limit={POSITIONS_PREVIEW_LIMIT} renderContainer={renderPositionsCell} />
           )}
           {isAddonCellVisible && addonCell && (
             <OverviewCell
@@ -325,6 +315,22 @@ function LandscapeWalletOverview({
       </div>
     </div>
   );
+
+  function renderPositionsCell(list: TeactNode, hasHiddenPositions: boolean) {
+    return (
+      <OverviewCell
+        caption={lang(positionsTitleKey)}
+        showAllLabel={lang('Show All Positions')}
+        showAllIcon="positions"
+        showAllAmount={perpsPositionsCount}
+        size={overviewCellSize}
+        isStretched={shouldStretchCell}
+        onShowAllClick={hasHiddenPositions ? handleShowAllPositions : undefined}
+      >
+        {list}
+      </OverviewCell>
+    );
+  }
 }
 
 export default memo(
@@ -339,8 +345,8 @@ export default memo(
         isCollectibleCellVisible: !accountSettings?.areCollectiblesHidden,
         perpsPositions: selectCanReadPerps(global) ? selectCurrentAccountPerps(global)?.snapshot?.positions : undefined,
         perpsAssetsById: selectPerpsMarketAssetsById(global),
-        isPerpsBlockVisible: selectIsPerpsWalletBlockVisible(global),
-        isPerpsSnapshotLoadFailed: selectCurrentAccountPerps(global)?.isSnapshotLoadFailed,
+        isPerpsBlockReading: selectIsPerpsWalletBlockReading(global),
+        shouldLoadPerpsOnce: selectShouldLoadPerpsOnce(global),
         positionsTitleKey: selectPerpsPositionsTitle(global),
         addonCellCaption: addonCell ? addonCell.selectCaption(global) : '',
         addonPositionCount: accountId ? addonCell?.selectCount(global, accountId) ?? 0 : 0,

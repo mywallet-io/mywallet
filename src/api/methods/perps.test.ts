@@ -42,6 +42,7 @@ import {
   executePerpsOpenPosition,
   executePerpsOpenPositionFromBalance,
   executePerpsWithdrawMargin,
+  hasPerpsDepositMovedToRoute,
   initPerps,
   isPerpsRouteDeposit,
   perpsBuildWithdrawal,
@@ -375,20 +376,47 @@ test.each([
   expect(callBackendPost).toHaveBeenCalledTimes(1);
 });
 
-test('a reduce sizes its order from the released margin and withdraws what the order frees', async () => {
+test('a reduce sends the size it sells with the reviewed position and withdraws what the order frees', async () => {
+  const reduce = {
+    chain: 'hyperliquid' as const, address: request.address, asset: request.asset,
+    depositAmount: '5', size: '0.0005', reduceOnly: true,
+    buildState: { abstractionMode: 'unifiedAccount', position: {
+      coin: 'BTC', szi: '0.002', leverage: { type: 'isolated' as const, value: 10 }, marginUsed: '20',
+      positionValue: '200', entryPx: '100000', unrealizedPnl: '0',
+    } },
+  };
   const reduceBuild = { ...build, deposit: undefined, updateLeverage: undefined };
   jest.mocked(callBackendPost).mockImplementation((url) => url.endsWith('/build')
     ? Promise.resolve(reduceBuild) : Promise.resolve({ phase: 'withdraw_unavailable', close: trade }));
-  await executePerpsModifyPosition('1-mainnet', 'token', {
-    chain: 'hyperliquid', address: request.address, asset: request.asset, depositAmount: '5', reduceOnly: true,
-  }, {});
-  expect(callBackendPost).toHaveBeenNthCalledWith(1, '/perps/position/modify/build', expect.objectContaining({
-    depositAmount: '5', reduceOnly: true,
-  }), expect.anything());
+  await executePerpsModifyPosition('1-mainnet', 'token', reduce, {});
+  const { depositAmount, ...built } = reduce;
+  expect(callBackendPost).toHaveBeenNthCalledWith(
+    1, '/perps/position/modify/build', expect.objectContaining(built), expect.anything(),
+  );
+  const body = jest.mocked(callBackendPost).mock.calls[0][1];
+  for (const field of ['leverage', 'depositAmount']) expect(body).not.toHaveProperty(field);
   expect(callBackendPost).toHaveBeenNthCalledWith(2, '/perps/position/close/execute', expect.objectContaining({
     ...JOURNAL, skipPositionFlatWait: true, destination: request.address,
   }), expect.anything());
   expect(jest.mocked(callBackendPost).mock.calls[1][1]).not.toHaveProperty('depositAmount');
+});
+
+test('a reduce that a backend without its size refuses signs and sends nothing', async () => {
+  jest.mocked(callBackendPost).mockRejectedValue(new ApiServerError('depositAmount or leverage is required', 400));
+  await expect(executePerpsModifyPosition('1-mainnet', 'token', {
+    ...request, depositAmount: '5', size: '0.0005', reduceOnly: true,
+  }, {})).rejects.toThrow('depositAmount or leverage is required');
+  expect(signHyperliquidExchangeBuild).not.toHaveBeenCalled();
+  expect(callBackendPost).toHaveBeenCalledTimes(1);
+});
+
+test('a reduce whose build is refused signs and sends nothing', async () => {
+  jest.mocked(callBackendPost).mockResolvedValue({ ...build, deposit: undefined, updateLeverage: undefined });
+  await expect(executePerpsModifyPosition('1-mainnet', 'token', {
+    ...request, depositAmount: '5', size: '0.0005', reduceOnly: true,
+  }, { validateBuild: () => { throw new Error('PerpsReviewChanged'); } })).rejects.toThrow('PerpsReviewChanged');
+  expect(signHyperliquidExchangeBuild).not.toHaveBeenCalled();
+  expect(callBackendPost).toHaveBeenCalledTimes(1);
 });
 
 test('reviewed full close uses close/build and still waits for a flat position', async () => {
@@ -1253,11 +1281,15 @@ test.each([
     'Deposit is below the minimum, Invalid size'],
   [{ error: 'Order value too small for BTC' }, 'PerpsOrderTooSmall'],
   [{ errors: [{ msg: 'Order value too small for ETH' }] }, 'PerpsOrderTooSmall'],
+  [{ error: 'Order value must be at least 10 USDC after lot rounding' }, 'PerpsOrderTooSmall'],
   [{ error: 'PerpsOrderTooSmall' }, 'PerpsOrderTooSmall'],
+  [{ error: 'Order size rounds to zero at the current price' }, 'PerpsOrderSizeRounding'],
   [{ error: 'Near Intents is not quoting this pair right now' }, 'PerpsRouteUnavailable'],
   [{ error: 'Relay is not quoting this pair right now' }, 'PerpsRouteUnavailable'],
   [{ errors: [{ msg: 'Origin asset is not available through Relay' }] }, 'PerpsRouteUnavailable'],
-  [{ error: 'Near Intents quote failed: rate budget spent' }, 'Near Intents quote failed: rate budget spent'],
+  [{ error: 'Near Intents quote failed: rate budget spent' }, 'PerpsRouteUnavailable'],
+  [{ error: 'Near Intents quote failed: unrecognized refusal' }, 'PerpsRouteUnavailable'],
+  [{ error: 'Relay quote failed: HTTP 502' }, 'PerpsRouteUnavailable'],
   [{ error: 'Position is no longer open' }, 'Position is no longer open'],
   [{ errors: [] }, 'Estimate failed.'],
   [{ error: '' }, 'Estimate failed.'],
@@ -1625,7 +1657,9 @@ test('execute requests keep their wire shape', async () => {
       '/perps/position/modify/build': { address: request.address, ...JOURNAL, updateLeverage: sides.updateLeverage },
     }, () => executePerpsModifyPosition('1-mainnet', 'token', { ...resize, depositAmount: '0', leverage: 20 }, {})),
     reduce: await bodies({ '/perps/position/modify/build': { ...orderBuild, ...sides } },
-      () => executePerpsModifyPosition('1-mainnet', 'token', { ...resize, depositAmount: '5', reduceOnly: true }, {}),
+      () => executePerpsModifyPosition('1-mainnet', 'token', {
+        ...resize, depositAmount: '5', size: '0.0005', reduceOnly: true,
+      }, {}),
     ),
     close: await bodies({ '/perps/position/close/build': orderBuild },
       () => executePerpsClosePosition('1-mainnet', 'token', { ...resize, slippage: 0.1 }, {})),
@@ -2005,7 +2039,9 @@ describe('a Near Intents deposit', () => {
   });
 
   /** 1Click's `/status` answer for the build's deposit address, as the real check reads it */
-  function mockOneClick(deadline: string, change?: (quoteRequest: Record<string, unknown>) => void) {
+  function mockOneClick(
+    deadline: string, change?: (quoteRequest: Record<string, unknown>) => void, onStatusRead?: NoneToVoidFunction,
+  ) {
     const { assertNearIntentsDepositIntegrity: realCheck } = jest.requireActual<
       typeof import('../common/nearIntentsDeposit')
     >('../common/nearIntentsDeposit');
@@ -2014,7 +2050,7 @@ describe('a Near Intents deposit', () => {
       dry: false, originAsset: 'nep141:eth.omft.near', depositType: 'ORIGIN_CHAIN',
       destinationAsset: '1cs_v1:hypercore:hip1:0x6d1e7cde53ba9467b783cb7c530ce054',
       recipient: request.address, recipientType: 'DESTINATION_CHAIN',
-      refundTo: request.address, refundType: 'ORIGIN_CHAIN',
+      refundTo: request.address, refundType: 'ORIGIN_CHAIN', deadline,
     };
     change?.(quoteRequest);
     const status = {
@@ -2030,9 +2066,13 @@ describe('a Near Intents deposit', () => {
     global.fetch = jest.fn((url: Parameters<typeof fetch>[0]) => Promise.resolve({
       ok: true,
       status: 200,
-      json: () => Promise.resolve(new URL(url instanceof URL ? url.href : url as string).pathname === '/v0/status'
-        ? status
-        : tokens),
+      json: () => {
+        if (new URL(url instanceof URL ? url.href : url as string).pathname !== '/v0/status') {
+          return Promise.resolve(tokens);
+        }
+        onStatusRead?.();
+        return Promise.resolve(status);
+      },
     } as Response));
   }
 
@@ -2058,6 +2098,26 @@ describe('a Near Intents deposit', () => {
       amount: 13_800_000_000_000_000n,
       providerPayment: expect.objectContaining({ expiresAt: Date.parse(deadline) }),
     }));
+  });
+
+  test('signs nothing when the review expires while 1Click answers', async () => {
+    mockBackend();
+    const reviewExpiresAt = Date.now() + 1_000;
+    const now = jest.spyOn(Date, 'now');
+    mockOneClick(new Date(reviewExpiresAt + 60_000).toISOString(), undefined, () => {
+      now.mockReturnValue(reviewExpiresAt + 4_000);
+    });
+
+    try {
+      await expect(executePerpsOpenFromSwap('1-mainnet', 'token', nearRequest, origin, { reviewExpiresAt }))
+        .rejects.toThrow('PerpsQuoteExpired');
+    } finally {
+      now.mockRestore();
+    }
+
+    expect(signHyperliquidExchangeBuild).not.toHaveBeenCalled();
+    expect(wasExecuted()).toBe(false);
+    expect(chains.ethereum.submitGasfullTransfer).not.toHaveBeenCalled();
   });
 
   test('to an address 1Click does not tie to the wallet reaches neither the exchange nor the chain', async () => {
@@ -2474,6 +2534,66 @@ describe('the tokens that pay for an order', () => {
     await expect(isPerpsRouteDeposit('1-mainnet', { tokenId: 'ton:native', blockchain: 'ton' })).resolves.toBe(false);
     await expect(isPerpsRouteDeposit('1-mainnet', { tokenId: 'solana:BONK', blockchain: 'solana' }))
       .resolves.toBe(false);
+  });
+});
+
+describe('a token whose swap deposit was refused', () => {
+  const gram = {
+    tokenId: 'ton:native', symbol: 'GRAM', name: 'Gram', decimals: 9, blockchain: 'ton', image: '',
+    priceUsd: 2, sources: ['relay'],
+  };
+  const usdt = {
+    tokenId: 'ton:EQUSDT', symbol: 'USDT', name: 'Tether USD', decimals: 6, blockchain: 'ton', image: '',
+    priceUsd: 1, sources: ['nearIntents'],
+  };
+  const deposit = { tokenId: 'ton:EQUSDT', blockchain: 'ton' };
+
+  beforeEach(async () => {
+    jest.mocked(fetchStoredAccount).mockResolvedValue({
+      type: 'bip39', byChain: { ton: { address: 'UQ-owner' } },
+    } as any);
+    jest.mocked(callBackendGet).mockResolvedValue({ assets: [gram, usdt], routeChains: ['ton'] });
+    await perpsGetDepositAssets();
+    jest.mocked(callBackendGet).mockClear();
+  });
+
+  afterAll(async () => {
+    jest.mocked(callBackendGet).mockResolvedValue({ assets: [] });
+    await perpsGetDepositAssets();
+  });
+
+  test('pays through a route once the backend took it off the list, however fresh the old list is', async () => {
+    jest.mocked(callBackendGet).mockResolvedValue({ assets: [gram], routeChains: ['ton'] });
+    await expect(isPerpsRouteDeposit('1-mainnet', deposit)).resolves.toBe(false);
+
+    await expect(hasPerpsDepositMovedToRoute('1-mainnet', deposit)).resolves.toBe(true);
+    await expect(isPerpsRouteDeposit('1-mainnet', deposit)).resolves.toBe(true);
+    expect(callBackendGet).toHaveBeenCalledTimes(1);
+  });
+
+  test('does not while the list still has it or cannot be read', async () => {
+    await expect(hasPerpsDepositMovedToRoute('1-mainnet', deposit)).resolves.toBe(false);
+
+    jest.mocked(callBackendGet).mockRejectedValue(new Error('offline'));
+    await expect(hasPerpsDepositMovedToRoute('1-mainnet', deposit)).resolves.toBe(false);
+
+    // The next quote asks for the list again instead of trusting the one older than the refusal
+    jest.mocked(callBackendGet).mockResolvedValue({ assets: [gram], routeChains: ['ton'] });
+    await expect(isPerpsRouteDeposit('1-mainnet', deposit)).resolves.toBe(true);
+  });
+
+  test('stays on the route when a list asked for before the refusal comes after it', async () => {
+    let answerOld!: (list: any) => void;
+    jest.mocked(callBackendGet).mockReturnValueOnce(new Promise((resolve) => {
+      answerOld = resolve;
+    }));
+    const old = perpsGetDepositAssets();
+    jest.mocked(callBackendGet).mockResolvedValue({ assets: [gram], routeChains: ['ton'] });
+    await expect(hasPerpsDepositMovedToRoute('1-mainnet', deposit)).resolves.toBe(true);
+
+    answerOld({ assets: [gram, usdt], routeChains: ['ton'] });
+    await old;
+    await expect(isPerpsRouteDeposit('1-mainnet', deposit)).resolves.toBe(true);
   });
 });
 

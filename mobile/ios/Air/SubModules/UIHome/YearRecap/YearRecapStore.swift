@@ -9,8 +9,8 @@ private let FIRST_PAUSE: TimeInterval = 2
 /// After a request that failed, and each failure makes the next pause longer
 private let FAILURE_PAUSE: TimeInterval = 5
 private let LONGEST_PAUSE: TimeInterval = 10 * 60
-/// The shortest pause before a recap that is being counted is asked about again
-private let SHORTEST_PENDING_PAUSE: TimeInterval = 10
+/// The shortest pause before a recap that is being counted is asked about again. The backend counts one in seconds.
+private let SHORTEST_PENDING_PAUSE: TimeInterval = 5
 
 /// The recaps the backend has counted for the wallets that were current since the launch. The backend counts a recap ahead of the request,
 /// and all that the stories show comes in its one answer, so nothing here reads what a wallet did. A recap that is not counted yet is counted after the request, and is asked about again while
@@ -25,16 +25,23 @@ final class YearRecapStore: WalletCoreData.EventsObserver {
         let addresses: [String: String]
     }
 
+    private struct OpenedStories {
+        let accountId: String
+        weak var controller: UIViewController?
+    }
+
     static let shared = YearRecapStore()
 
     /// The year to look back on now, or nil when there is none
     private(set) var year = yearRecapYear()
+    /// Kept here as a change of the config is not observed by itself
+    private(set) var isCapsuleEnabled = ConfigStore.shared.isEnabled(.yearRecapCapsule)
     private var entries: [String: Entry] = [:]
     @PerceptionIgnored private var loadingAccountIds: Set<String> = []
-    /// The wallets with no recap to show until the next launch: the backend gives them none, or theirs has been shown
+    /// The wallets with no recap to show until the next launch, as the backend gives them none
     @PerceptionIgnored private var closedAccountIds: Set<String> = []
-    /// The wallet whose stories are on the screen. It is noted as shown by then, and its banner stays under them.
-    @PerceptionIgnored private var showingAccountId: String?
+    /// The stories opened last, which do not open a second time over themselves
+    private var opened: OpenedStories?
     /// The wallets whose next request is not to wait out its pause
     @PerceptionIgnored private var hurriedAccountIds: Set<String> = []
 
@@ -74,7 +81,7 @@ final class YearRecapStore: WalletCoreData.EventsObserver {
             let answer = try? await Api.fetchYearRecap(accountId: id, year: year)
             // The answer goes by the account id, which can hold another wallet by now. That wallet is asked about anew, and no
             // answer about the one before it is taken for its own.
-            guard AccountStore.accountsById[id]?.addressByChain == addresses else {
+            guard let account = AccountStore.accountsById[id], account.addressByChain == addresses else {
                 pause = FIRST_PAUSE
                 failurePause = FAILURE_PAUSE
                 continue
@@ -87,7 +94,7 @@ final class YearRecapStore: WalletCoreData.EventsObserver {
             switch answer.status {
             case .ready:
                 guard let recap = answer.recap else { return }
-                entries[id] = Entry(recap: recap, baseCurrency: TokenStore.baseCurrency, addresses: addresses)
+                keep(recap, of: account)
                 return
             case .pending:
                 pause = max((answer.retryAfterMs ?? 0) / 1000, SHORTEST_PENDING_PAUSE)
@@ -99,40 +106,44 @@ final class YearRecapStore: WalletCoreData.EventsObserver {
         }
     }
 
+    func keep(_ recap: ApiYearRecap, of account: MAccount) {
+        entries[account.id] = Entry(recap: recap, baseCurrency: TokenStore.baseCurrency, addresses: account.addressByChain)
+    }
+
     /// Asks about the wallet's recap now where it was to be asked about after a pause: the backend's push says it is counted, or the app
     /// is back on the screen
     func hurry(_ accountId: String) {
         if loadingAccountIds.contains(accountId) { hurriedAccountIds.insert(accountId) }
     }
 
+    /// Whether the stories of the wallet are on the screen
     func isShowing(_ accountId: String) -> Bool {
-        showingAccountId == accountId
+        opened?.accountId == accountId && opened?.controller?.presentingViewController != nil
     }
 
-    /// The stories of the wallet are on the screen, so its banner stays until they close
-    func show(_ accountId: String) {
-        showingAccountId = accountId
+    func didOpen(_ stories: UIViewController, of accountId: String) {
+        opened = OpenedStories(accountId: accountId, controller: stories)
     }
 
-    /// The recap of the wallet has been shown or turned down, so it has none to show any more
-    func close(_ accountId: String) {
-        if showingAccountId == accountId { showingAccountId = nil }
-        closedAccountIds.insert(accountId)
-        entries[accountId] = nil
+    /// The stories opened after these stay
+    func didClose(_ stories: UIViewController) {
+        if opened?.controller === stories { opened = nil }
     }
 
     func walletCore(event: WalletCoreData.Event) {
         switch event {
+        case .configChanged:
+            isCapsuleEnabled = ConfigStore.shared.isEnabled(.yearRecapCapsule)
         case .accountDeleted(let accountId):
             entries[accountId] = nil
             closedAccountIds.remove(accountId)
             hurriedAccountIds.remove(accountId)
-            if showingAccountId == accountId { showingAccountId = nil }
+            if opened?.accountId == accountId { opened = nil }
         case .accountsReset:
             entries = [:]
             closedAccountIds = []
             hurriedAccountIds = []
-            showingAccountId = nil
+            opened = nil
         default:
             break
         }

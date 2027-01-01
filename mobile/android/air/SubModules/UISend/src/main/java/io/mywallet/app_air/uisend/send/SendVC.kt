@@ -78,7 +78,6 @@ import io.mywallet.app_air.walletbasecontext.theme.color
 import io.mywallet.app_air.walletbasecontext.utils.formatStartEndAddress
 import io.mywallet.app_air.walletbasecontext.utils.getDrawableCompat
 import io.mywallet.app_air.walletcontext.globalStorage.WGlobalStorage
-import io.mywallet.app_air.walletcontext.helpers.DNSHelpers
 import io.mywallet.app_air.walletcontext.helpers.WInterpolator
 import io.mywallet.app_air.walletcontext.utils.CoinUtils
 import io.mywallet.app_air.walletcontext.utils.VerticalImageSpan
@@ -610,7 +609,7 @@ class SendVC(
             keyword,
             autoselect = isAutoselectAllowed &&
                 resolvedLookup == null &&
-                !DNSHelpers.isDnsDomain(keyword.trim())
+                !MBlockchain.isValidDNSOnAnyChain(keyword.trim())
         )
     }
 
@@ -1138,7 +1137,7 @@ class SendVC(
             if (initialPreparation !is SendViewModel.TransferPreparation.Ready) {
                 Logger.e(
                     Logger.LogTag.SEND,
-                    "Send confirmation blocked: resolved destination is missing"
+                    "Send confirmation blocked: $initialPreparation"
                 )
                 showError(null)
                 return@let
@@ -1151,7 +1150,8 @@ class SendVC(
                 name = addressInputView.autocompleteResult?.name,
                 isScam = config.isScam == true || viewModel.addressInfoFlow.value?.isScam == true,
                 isSell = isSell,
-                shouldRequireFreshAuth = shouldRequireFreshAuth
+                shouldRequireFreshAuth = shouldRequireFreshAuth,
+                domainAddressWarning = viewModel.getDomainAddressWarning(config)
             )
             val isHardware = AccountStore.activeAccount?.isHardware == true
             vc.setNextTask { passcode ->
@@ -1173,7 +1173,7 @@ class SendVC(
                             if (preparation !is SendViewModel.TransferPreparation.Ready) {
                                 Logger.e(
                                     Logger.LogTag.SEND,
-                                    "Send submission blocked: resolved destination is missing"
+                                    "Send submission blocked: $preparation"
                                 )
                                 showSubmissionError(null)
                                 return@launch

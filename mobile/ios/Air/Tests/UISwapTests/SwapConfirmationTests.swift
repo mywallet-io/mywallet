@@ -268,6 +268,16 @@ struct SwapConfirmationTests {
     }
 
     @Test(arguments: [false, true])
+    func `an edit that keeps the request confirms the buy amount of its quote`(crosschain: Bool) async throws {
+        let harness = Harness(crosschain: crosschain)
+        try await harness.publishQuote()
+        let quoted = try #require(harness.model.makeConfirmationSnapshot()).confirmation
+
+        harness.model.input.buyingAmount = quoted.buying.amount * 2
+        #expect(harness.model.makeConfirmationSnapshot()?.confirmation == quoted)
+    }
+
+    @Test(arguments: [false, true])
     func `rate limited refresh keeps only a matching quote usable`(crosschain: Bool) async throws {
         let harness = Harness(crosschain: crosschain)
         let model = harness.model
@@ -323,18 +333,33 @@ struct SwapConfirmationTests {
     }
 
     @Test
+    func `an amount outside the exchange limits stretches the refresh and a price restores it`() async throws {
+        let harness = Harness(crosschain: true)
+        let model = harness.model
+        for expected in [1.5, 3, 6] {
+            try await harness.publishRefresh(quote(crosschain: true, amount: 0.05, toAmount: 0))
+            #expect(model.estimate.refreshInterval == .seconds(expected))
+        }
+        #expect(model.estimate.current?.draft.hasQuote == true)
+
+        try await harness.publishRefresh(quote(crosschain: true, amount: 1))
+        #expect(model.estimate.refreshInterval == .seconds(1.5))
+    }
+
+    @Test
     func `a route through an exchange first warns of the price impact of its later hops`() async throws {
         let harness = Harness(crosschain: true, tokenOut: .ETH_USDT_MAINNET)
         let model = harness.model
         try await harness.publishRoute(impact: 20)
 
         #expect(model.quotedRoute == .cex)
-        #expect(model.displayImpactWarning == 20)
-        guard case .priceImpactWarning(let impact, .confirmSwap) = model.continueRoute() else {
+        #expect(model.displayImpactWarning?.gap == 20)
+        guard case .priceImpactWarning(let warning, .confirmSwap) = model.continueRoute() else {
             Issue.record("The route goes to its confirmation without the price impact warning")
             return
         }
-        #expect(impact == 20)
+        #expect(warning.gap == 20)
+        #expect(!warning.isAboveMarket)
     }
 
     @Test
@@ -348,6 +373,34 @@ struct SwapConfirmationTests {
             Issue.record("The route does not go straight to its confirmation")
             return
         }
+    }
+
+    @Test(arguments: [false, true])
+    func `a swap that sends from a multisig wallet cannot confirm`(crosschain: Bool) async throws {
+        let harness = Harness(crosschain: crosschain, multisigChain: .ton)
+        let model = harness.model
+        #expect(model.currentButtonState == .blocked(.multisig))
+        try await harness.publishQuote()
+
+        #expect(model.currentButtonState == .blocked(.multisig))
+        expectCannotConfirm(model)
+    }
+
+    @Test
+    func `a swap into a multisig wallet confirms`() async throws {
+        let harness = Harness(crosschain: true, multisigChain: .ethereum)
+        try await harness.publishQuote()
+
+        #expect(harness.model.makeConfirmationSnapshot() != nil)
+    }
+
+    @Test
+    func `a route whose later hop sends from a multisig wallet cannot confirm`() async throws {
+        let harness = Harness(crosschain: true, tokenOut: .ETH_USDT_MAINNET, multisigChain: .ethereum)
+        try await harness.publishRoute(impact: 1)
+
+        #expect(harness.model.currentButtonState == .blocked(.multisig))
+        expectCannotConfirm(harness.model)
     }
 
     @Test
@@ -381,7 +434,7 @@ private let rateLimitError = SdkError.apiReturnedError(error: "Requests limit ex
     let balances: AccountBalances
     let model: SwapModel
 
-    init(crosschain: Bool, defaultSellingAmount: MDouble? = 1, tokenOut: ApiToken? = nil) {
+    init(crosschain: Bool, defaultSellingAmount: MDouble? = 1, tokenOut: ApiToken? = nil, multisigChain: ApiChain? = nil) {
         self.crosschain = crosschain
         let accountId = "swapconfirmation\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))-mainnet"
         let store = _BalancesStore.liveValue
@@ -398,7 +451,10 @@ private let rateLimitError = SdkError.apiReturnedError(error: "Requests limit ex
                 defaultSellingAmount: defaultSellingAmount,
                 accountContext: AccountContext(source: .constant(MAccount(
                     id: accountId, title: nil, type: .mnemonic,
-                    byChain: [.ton: AccountChain(address: "ton-address"), .ethereum: AccountChain(address: "eth-address")]
+                    byChain: [
+                        .ton: AccountChain(address: "ton-address", isMultisig: multisigChain == .ton),
+                        .ethereum: AccountChain(address: "eth-address", isMultisig: multisigChain == .ethereum),
+                    ]
                 ))),
                 estimateLoader: { [probe] request, _ in try await probe.load(request) }
             )
@@ -412,6 +468,15 @@ private let rateLimitError = SdkError.apiReturnedError(error: "Requests limit ex
         try await waitUntil { self.model.estimate.current?.draft.hasQuote == true }
         // The model adjusts the production backoff interval after publishing.
         model.estimate.refreshInterval = nil
+    }
+
+    /// Finishes one load, waits for the interval the model picks, and asks for the next one at once
+    func publishRefresh(_ update: SwapEstimateUpdate) async throws {
+        model.estimate.refreshInterval = nil
+        if !probe.hasPendingLoad { model.estimate.refresh() }
+        try await waitUntil { self.probe.hasPendingLoad }
+        try probe.finish(.success(update))
+        try await waitUntil { self.model.estimate.refreshInterval != nil }
     }
 
     /// The quote as the form shows a route of hops: the estimate of its first hop, beside the route with its impact
@@ -463,12 +528,13 @@ private let rateLimitError = SdkError.apiReturnedError(error: "Requests limit ex
 }
 
 private func quote(
-    crosschain: Bool, amount: Double, networkFee: String = "0.01", realNetworkFee: String = "0.01", side: SwapSide = .selling
+    crosschain: Bool, amount: Double, networkFee: String = "0.01", realNetworkFee: String = "0.01", side: SwapSide = .selling,
+    toAmount: Double? = nil
 ) throws -> SwapEstimateUpdate {
     var payload: [String: Any] = [
         "route": crosschain ? "cex" : "dex", "from": TONCOIN_TOKEN_ID,
         "to": crosschain ? ETH_TOKEN_ID : TON_USDT_TOKEN_ID,
-        "fromAmount": String(amount), "toAmount": String(amount * 5), "swapFee": "0",
+        "fromAmount": String(amount), "toAmount": String(toAmount ?? amount * 5), "swapFee": "0",
         "networkFee": networkFee, "realNetworkFee": realNetworkFee, "dieselStatus": DieselStatus.notAvailable.rawValue
     ]
     if crosschain {
@@ -486,7 +552,7 @@ private func quote(
     }
     return SwapEstimateUpdate(
         changedFrom: side,
-        estimatedAmounts: .init(changedFrom: side, fromAmount: MDouble(amount), toAmount: MDouble(amount * 5)),
+        estimatedAmounts: .init(changedFrom: side, fromAmount: MDouble(amount), toAmount: MDouble(toAmount ?? amount * 5)),
         backendMaxAmount: nil,
         stateUpdate: SwapEstimateResult(changedFrom: side, response: response)
     )

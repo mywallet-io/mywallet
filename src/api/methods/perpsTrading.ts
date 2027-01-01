@@ -2,7 +2,10 @@ import type { LangCode } from '../../global/types';
 import type { CctpDepositReview } from '../chains/evm/providerPayment';
 import type { HyperliquidBookOrder } from '../common/hyperliquidBook';
 import type {
-  ApiBackendConfig, ApiChain, ApiFuturesRouteOpenClaim, ApiPerpsActivityPageRequest, ApiPerpsAssetWithdrawalStatus,
+  ApiBackendConfig, ApiChain, ApiFuturesRouteOpenClaim, ApiFuturesRouteOrderRequest, ApiFuturesRouteQuote,
+  ApiOperation,
+  ApiPerpsActivityPageRequest,
+  ApiPerpsAssetWithdrawalStatus,
   ApiPerpsBuildWithdrawalRequest,
   ApiPerpsDepositAsset,
   ApiPerpsEstimatePositionRequest,
@@ -36,7 +39,7 @@ import type { PerpsPreviewEstimate } from './perpsPreviewEstimate';
 import { ApiCommonError, ApiTransactionError } from '../types';
 
 import {
-  ARBITRUM_USDC_MAINNET, BRILLIANT_API_BASE_URL, DEFAULT_SLIPPAGE_VALUE, getIsFuturesEnabled,
+  ARBITRUM_USDC_MAINNET, BRILLIANT_API_BASE_URL, DEFAULT_SLIPPAGE_VALUE, getIsFuturesEnabled, IS_AIR_APP,
 } from '../../config';
 import { Big } from '../../lib/big.js';
 import { parseAccountId } from '../../util/account';
@@ -73,8 +76,8 @@ import {
 } from '../common/hyperliquidMarketData';
 import { fetchHyperliquidWithdrawalState, readAbstractionMode } from '../common/hyperliquidPositions';
 import { closeIdleHyperliquidSocket } from '../common/hyperliquidSocket';
-import { FINISHED_RETENTION, forgetOperationAuthorization, forgetPerpsOrderRecord, getOperationAuthorization,
-  getOperationStepState, isOperationRunning, readLatestOperation, readOperation,
+import { FINISHED_RETENTION, forgetOperationAuthorization, forgetPerpsOrderRecord, getAccountOperations,
+  getOperationAuthorization, getOperationStepState, isOperationRunning, readLatestOperation, readOperation,
   requestOperationAuthorization, resumeOperationRun, saveOperation, setOperationStep, startOperationRun,
   startOperationWaiting, stopOperation,
 } from '../common/operations';
@@ -96,6 +99,7 @@ import {
   PERPS_CCTP_FORWARD_FEE_USDC,
   PERPS_CCTP_WITHDRAW_GAS_RESERVE_USDC,
   PERPS_GASLESS_GAS_FALLBACK_USDC,
+  PERPS_REVIEW_PRICE_TOLERANCE,
   PERPS_SWAP_DEPOSIT_EXECUTE_TIMEOUT_MS,
   PERPS_SWAP_ORIGIN_TOLERANCE,
   PERPS_TRADE_WINDOW_MS,
@@ -125,6 +129,7 @@ import {
   getPerpsPositionMark,
   getPerpsReceiveEstimate,
   getPerpsWireAssetIndex,
+  isPerpsDraftReleasing,
   isPerpsQuoteBuying,
   limitPerpsLeverageChangeDeposit,
   minimumIncreaseCollateral,
@@ -163,6 +168,7 @@ import {
   findPerpsNativeDepositAsset,
   getPerpsActivityWindow,
   getPerpsWallet,
+  hasPerpsDepositMovedToRoute,
   isPerpsRouteDeposit,
   perpsBuildWithdrawal,
   perpsCheckActivityStatus,
@@ -215,12 +221,16 @@ type BalanceDepositReview = { accountId: string; address: string; expiresAt: num
     kind: 'converted';
     fromAddress: string;
     chain: ApiChain;
+    /** Asks the provider again whether the address still takes this deposit, and until when */
+    recheck: () => Promise<number>;
     transfer: ApiSubmitTransferOptions & { providerPayment: { expiresAt: number } };
   }
 );
 const balanceDepositReviews = new Map<string, BalanceDepositReview>();
 const balanceAccountIds = new Set<string>();
 const operations = new Map<string, ApiPerpsOperation>();
+/** The account and the market of each Futures route order being started, until it is recorded */
+const startingRouteOrders = new Set<string>();
 const followedOrders = new Set<ApiPerpsOperation>();
 const withdrawalReviews = new Map<string, {
   request: ApiPerpsBuildWithdrawalRequest;
@@ -256,6 +266,7 @@ export function destroyPerpsTrading() {
   registrationController = undefined;
   registeredWallets.clear();
   openMinimum = undefined;
+  routeCheck = undefined;
   failedOpenOrders.clear();
   destroyHyperliquidMarketData();
   destroyHyperliquidBook();
@@ -318,7 +329,7 @@ function readExistingOperation(accountId: string, operationId: string): ApiPerps
 
 function hasBlockingOperation(accountId: string, { exceptId, quote }: {
   exceptId?: string;
-  quote?: ApiPerpsQuote;
+  quote?: Pick<ApiPerpsQuote, 'assetId' | 'kind' | 'withdrawToWallet'>;
 } = {}): boolean {
   if (balanceAccountIds.has(accountId)) return true;
   for (const operation of operations.values()) {
@@ -331,6 +342,82 @@ function hasBlockingOperation(accountId: string, { exceptId, quote }: {
     return true;
   }
   return false;
+}
+
+async function hasStoredRouteOrder(accountId: string, assetId: string) {
+  return (await getAccountOperations(accountId)).some((operation) => (
+    operation.kind === 'futuresRouteOrder' && operation.order.assetId === assetId && isUnfinished(operation)
+  ));
+}
+
+/** `hasBlockingOperation` by the storage, which also has the orders another app instance sent */
+async function hasBlockingStoredOrder(accountId: string, { assetId, kind }: Pick<ApiPerpsQuote, 'assetId' | 'kind'>) {
+  if (await hasStoredRouteOrder(accountId, assetId)) return true;
+
+  return (await getAccountOperations(accountId)).some((operation) => {
+    // A traded order may still wait for its withdrawal, which leaves the market free
+    if (operation.kind !== 'perpsOrder' || !isUnfinished(operation)
+      || !operation.steps.some(({ id, state }) => id === 'trade' && state !== 'done')) return false;
+    if (operation.order.assetId === assetId) return true;
+    if (operation.state === 'needsAuthorization' || operations.has(operation.id)) return false;
+    // The rule of `otherMarketPermissions` for a sent deposit
+    const { kind: otherKind, deposit } = operation.order;
+    const isDepositSent = getOperationStepState(operation, 'deposit') === 'done' && Boolean(deposit?.txHash);
+    return !(kind === 'open' && (otherKind === 'open' || otherKind === 'increase') && isDepositSent);
+  });
+}
+
+function isUnfinished({ state, isOutcomePending }: ApiOperation) {
+  return state === 'running' || state === 'waiting' || state === 'needsAuthorization' || Boolean(isOutcomePending);
+}
+
+/**
+ * Takes the market for a Futures route order that is about to start, whose own operation comes only once its swap
+ * delivered: an order sent meanwhile would add to the same position twice. It refuses what the order itself would be
+ * refused for after the swap: another order in its way and a position other than the confirmed one. `release` is
+ * called once the start is recorded or failed, and `price` is what the least order of the review would fill at now.
+ */
+export async function reservePerpsRouteOrder(
+  accountId: string,
+  { kind = 'open', assetId, side, leverage, orderSize, previousCollateral, previousSize }: ApiFuturesRouteOrderRequest,
+): Promise<{ price: string; positionSize?: string; release: NoneToVoidFunction }> {
+  const key = `${accountId} ${assetId}`;
+  if (startingRouteOrders.has(key) || hasBlockingOperation(accountId, { quote: { assetId, kind } })) {
+    throw new Error('PerpsOperationPending');
+  }
+
+  startingRouteOrders.add(key);
+  const release = () => {
+    startingRouteOrders.delete(key);
+  };
+  try {
+    if (await hasBlockingStoredOrder(accountId, { assetId, kind })) {
+      throw new Error('PerpsOperationPending');
+    }
+    const [{ address }, { asset }] = await Promise.all([
+      getPerpsWallet(accountId, true), getPerpsQuoteMarket(assetId),
+    ]);
+    // The swap can't be taken back, so the position is read as for an order about to be sent
+    const [positions, book] = await Promise.all([
+      readPerpsAccountPositions(accountId, address, { submitDex: asset.dex }, 'reservePerpsRouteOrder'),
+      waitForHyperliquidBookPrice(
+        asset.name, orderSize ? { isBuying: side === 'long', size: orderSize } : undefined, PERPS_BOOK_WAIT_MS,
+      ),
+    ]);
+    const position = findPerpsPosition(accountId, asset, positions);
+    const isAsConfirmed = kind === 'open' ? !position : position?.side === side
+      && position.raw.leverage.type === 'isolated' && position.raw.leverage.value === leverage
+      && !(previousCollateral && Big(previousCollateral).minus(position.collateral).gte(MIN_COLLATERAL_LOSS))
+      && !(previousSize && Big(position.size).lt(previousSize));
+    if (!isAsConfirmed) throw new Error('PerpsPositionChanged');
+
+    if (!book.price) throw new Error(book.error);
+
+    return { price: book.price, positionSize: position?.size, release };
+  } catch (err) {
+    release();
+    throw err;
+  }
 }
 
 function isRejectedExchangeSignature(operation: ApiPerpsOperation): boolean {
@@ -401,8 +488,8 @@ function findPerpsPosition(
 }
 
 const PERPS_QUOTE_TTL_MS = 60_000;
-// The route estimate's answer for an amount whose delivery the gas reserve takes whole
-const ROUTE_AMOUNT_TOO_SMALL = 'Too small amount';
+// What a deposit provider answers for less than it takes, and a route estimate for less than its gas reserve
+const SWAP_AMOUNT_TOO_SMALL = 'Too small amount';
 // After a removal, equity must cover at least 10% of the position value
 const PERPS_MARGIN_REMOVAL_MAX_LEVERAGE = 10;
 // The native estimate prices typical gas used. Alchemy reserves the full userOp gas limits before signing.
@@ -411,6 +498,8 @@ const PERPS_BALANCE_DEPOSIT_FEE_BUDGET_FACTOR = 4;
 let lastOriginFee: { accountId: string; tokenId: string; fee: bigint; expiresAt: number } | undefined;
 /** How long a quote to sign waits for the first order book of its market before it takes `allMids` */
 const PERPS_BOOK_WAIT_MS = 1_500;
+/** In USDC. Hourly funding takes less from most positions, and the clients round what they show to cents */
+const MIN_COLLATERAL_LOSS = 0.01;
 
 /**
  * A budgeted open spends a fixed origin amount and sizes the order from the minimum USDC credit.
@@ -535,19 +624,14 @@ async function quoteSwapDeposit(
 
     if (id) reviewPerpsDepositAccount(quote, asset.dex, getPerpsPositionsState(positions));
     applyPerpsWorstPrice(quote, asset, draft.slippage);
-    if (id && isAwaited) {
-      // The review names the network fee of the deposit, as that of an open does. The wallet does not hold the token
-      // yet, so its transfer is priced as that of its least unit, which costs the same
-      const cost = await getSwapNetworkCost(accountId, chain, deposit.tokenId, contract, 1n, source);
-      quote.originNetworkFee = cost.originNetworkFee;
-      quote.networkFeeLimit = cost.networkFeeLimit;
-    }
     const finished = await finishSwapDepositQuote(
       accountId, chain, address, fromAddress, deposit, contract, quote, asset, id, preview, position, isAwaited,
     );
     // The estimate set what the deposit credits, which has the limits of any addition
     if (exactAmount) {
-      assertSwapIncreaseDeposit(Big(finished.paymentAmount), position, limits, price, asset.szDecimals);
+      const paid = deposit.priceUsd
+        ? exactAmount.times(getPerpsOpenTokenPrice(deposit.tokenId, deposit.priceUsd)) : undefined;
+      assertSwapIncreaseDeposit(Big(finished.paymentAmount), position, limits, price, asset.szDecimals, paid);
     }
     return finished;
   }
@@ -629,6 +713,20 @@ async function finishSwapDepositQuote(
 
   if (!quoted || !readPositiveDecimal(quoted)) throw new Error('PerpsIncompleteData');
 
+  if (id && quote.increaseFromSwap) {
+    // The wallet does not hold an awaited token yet, so its least unit is priced, whose transfer costs the same
+    const cost = await getSwapNetworkCost(
+      accountId, chain, deposit.tokenId, contract, isAwaited ? 1n : fromDecimal(quoted, deposit.decimals),
+      quote.increaseFromSwap.fundingSource, { isAmountExact: !isAwaited },
+    ).catch(async (err) => {
+      // Some chains price no transfer above the balance, and the wallet is then short of the payment itself
+      if (!isAwaited) await assertSwapDepositCovers(accountId, chain, fromAddress, deposit, contract, quoted);
+      throw err;
+    });
+    quote.originNetworkFee = cost.originNetworkFee;
+    quote.networkFeeLimit = cost.networkFeeLimit;
+  }
+
   if (!isAwaited) await assertSwapDepositCovers(accountId, chain, fromAddress, deposit, contract, quoted, quote);
 
   if (id && !position) {
@@ -668,6 +766,8 @@ function assertSwapIncreaseDeposit(
   limits: ApiPerpsLimits,
   price: Big,
   szDecimals: number,
+  // The dollars that credit `added`, which the minimum is named in
+  paid = added,
 ) {
   const collateral = Big(position.collateral);
   const depositMinimum = Big(limits.minIncreaseDepositUsdc).minus(PERPS_CCTP_FORWARD_FEE_USDC);
@@ -699,7 +799,7 @@ function assertSwapIncreaseDeposit(
   }
 
   throw Object.assign(new Error('PerpsAmountTooSmall'), {
-    minimumAmount: minimumAmount.toFixed(),
+    minimumAmount: minimumAmount.minus(collateral).times(paid).div(added).plus(collateral).toFixed(),
     ...(isMinimumExclusive ? { isMinimumExclusive: true } : undefined),
   });
 }
@@ -896,9 +996,9 @@ export async function perpsGetLeverageEstimate(
   }
   const preview = createPerpsPreviewEstimate(accountId, 'leverage');
   if (draft.depositFrom) {
-    const quote = await isPerpsRouteDeposit(accountId, draft.depositFrom)
-      ? await quoteRoutedOrder(accountId, draft, false)
-      : await quoteSwapDeposit(accountId, draft, '', preview);
+    const quote = await quoteTokenPayment(
+      accountId, draft, false, () => quoteSwapDeposit(accountId, draft, '', preview),
+    );
 
     return { leverage: draft.leverage, liquidationPrice: quote.estimatedLiquidationPrice };
   }
@@ -1067,21 +1167,54 @@ export async function perpsGetWorstTrade(accountId: string): Promise<ApiPerpsWor
   return findWorstClosedTrade(normalizeWorstTradePage(snapshot, address).fills, startTime, endTime);
 }
 
+/** The English descriptions of the markets whose details were read in another language, by asset; empty for none */
+const englishDescriptions = new Map<string, string>();
+
 export async function perpsGetAssetDetail(
   accountId: string, assetId: string, page: ApiPerpsActivityPageRequest = {}, langCode?: LangCode,
 ) {
   const { address } = await getPerpsWallet(accountId);
   const market = { asset: assetId, langCode, includePosition: false };
   const historyPage = page.marginTopUpLimit ? { ...page, includeMarginRemovals: true } : page;
-  const detail = isPerpsHistoryTransportEnabled()
-    ? await getBackendTransportSdk('mainnet').getPerpsAsset({ accountId, page: historyPage, ...market })
-    : await perpsGetAsset({ ...historyPage, chain: 'hyperliquid', address, ...market });
+  // Classic doesn't offer the original
+  const needsOriginal = IS_AIR_APP && langCode && langCode !== 'en' && !page.cursor;
+  const [detail, englishDescription] = await Promise.all([
+    isPerpsHistoryTransportEnabled()
+      ? getBackendTransportSdk('mainnet').getPerpsAsset({ accountId, page: historyPage, ...market })
+      : perpsGetAsset({ ...historyPage, chain: 'hyperliquid', address, ...market }),
+    needsOriginal ? readEnglishDescription(address, assetId) : undefined,
+  ]);
   if (detail.asset?.id !== assetId) throw new Error('PerpsIncompleteData');
   // Keep the selected market's book warm between detail refreshes so Review can price the order immediately
   if (!page.cursor) readHyperliquidBookPrice(detail.asset.name);
   await refreshHyperliquidMarketData(detail.asset);
 
-  return { asset: enrichAsset(detail.asset), history: normalizePerpsActivityPage(detail, address, assetId) };
+  const asset = enrichAsset(detail.asset);
+  if (asset.description && englishDescription && englishDescription !== asset.description) {
+    asset.originalDescription = englishDescription;
+  }
+
+  return { asset, history: normalizePerpsActivityPage(detail, address, assetId) };
+}
+
+/** The backend gives one language at a time. The description is an extra, so a failed read leaves it out. */
+async function readEnglishDescription(address: string, assetId: string) {
+  const known = englishDescriptions.get(assetId);
+  if (known !== undefined) return known;
+
+  try {
+    const { asset } = await perpsGetAsset({
+      chain: 'hyperliquid', address, asset: assetId, limit: 1,
+    });
+    if (asset?.id !== assetId) return undefined;
+
+    const description = asset.description ?? '';
+    englishDescriptions.set(assetId, description);
+    return description;
+  } catch (err) {
+    logDebugError('readEnglishDescription', err);
+    return undefined;
+  }
 }
 
 function estimateRequest(quote: ApiPerpsQuote, deferSwap: boolean): Omit<ApiPerpsEstimatePositionRequest, 'price'> {
@@ -1291,20 +1424,23 @@ function getOpenGasReserve(gas: PerpsDepositGas, previousLimit?: ApiPerpsQuote['
 
 async function getSwapNetworkCost(
   accountId: string, chain: ApiChain, tokenId: string, contract: string | undefined, transferAmount: bigint,
-  source: ApiPerpsSwapDepositSource, previousLimit?: string,
+  source: ApiPerpsSwapDepositSource,
+  { previousLimit, isAmountExact }: { previousLimit?: string; isAmountExact?: boolean } = {},
 ) {
   const { feeCheckAddress, nativeToken, nativeRelayFeeCheckMemo } = getChainConfig(chain);
   const { checkTransactionDraft } = await import('./transfer');
   // The build supplies the actual order id. Price a comment of the same size before reserving the swap.
   const memo = source === 'relay' && !contract && nativeRelayFeeCheckMemo;
   const checkFee = (amount: bigint) => checkTransactionDraft(chain, {
-    accountId, toAddress: feeCheckAddress, tokenAddress: contract, amount,
+    accountId, toAddress: feeCheckAddress, tokenAddress: contract, amount, isAmountExact,
     payload: memo ? { type: 'comment', text: memo } : undefined,
   });
   const transfer = await checkFee(transferAmount);
   let fee = transfer.explainedFee?.fullFee?.nativeSum;
-  // A full-balance transfer with a comment can leave no room for the 2FA refill. Keep the memo on the fee probe.
-  if (memo && transferAmount > 1n && fee === undefined && transfer.error === ApiTransactionError.InsufficientBalance) {
+  // A full-balance transfer with a comment or of an exact amount can leave no room for the 2FA refill. Keep the memo on
+  // the fee probe.
+  if ((memo || isAmountExact) && transferAmount > 1n && fee === undefined
+    && transfer.error === ApiTransactionError.InsufficientBalance) {
     fee = (await checkFee(1n)).explainedFee?.fullFee?.nativeSum;
   }
   if (fee === undefined) throw new Error('PerpsIncompleteData');
@@ -1349,7 +1485,7 @@ async function getDepositNetworkCost(
       accountId, deposit.blockchain, deposit.tokenId, contract,
       // A token the wallet does not hold yet is priced as the transfer of its least unit, which costs the same
       isAwaited ? 1n : fromDecimal(budget.div(sourcePrice).round(decimals, Big.roundDown).toFixed(), decimals),
-      swapSource, previousLimit?.amount,
+      swapSource, { previousLimit: previousLimit?.amount },
     );
     ({ networkFeeLimit, originNetworkFee } = cost);
     if (!contract) feeFromBudget = Big(cost.reserved).times(sourcePrice);
@@ -1369,10 +1505,26 @@ async function getDepositNetworkCost(
   return { gas, reserve, networkFeeLimit, originNetworkFee, feeFromBudget, sourcePrice, decimals };
 }
 
+const OPEN_CHECK_TTL_MS = 30_000;
+/** How long a form waits for what a swap guarantees before it goes on with the expected output. Review always waits */
+const OPEN_CHECK_WAIT_MS = 3_000;
+// How far the least deposit of a route may be from its share of the quoted one, as a part of it
+const LEAST_DEPOSIT_DRIFT = 0.005;
+// The most of a deposit's cost that counts as fixed, in USDC. A gas spike on Ethereum makes it several dollars
+const MAX_DEPOSIT_FIXED_COST = 10;
+const LEAST_DEPOSIT_RETRIES = 2;
+
 // One opening form shares its fee reserve and dry conversion across keystrokes. Review never reads this cache.
 let openMinimum: {
   key: string; expiresAt: number; pending: ReturnType<typeof readOpenMinimum>;
 } | undefined;
+
+type LeastDeliveryCheck = {
+  key: string; expiresAt: number; budget: Big; settled: Promise<void>; isUnanswered?: boolean; refusal?: Error;
+};
+
+// An amount whose least delivery makes an order vouches for every larger one of the same form. Review never reads it.
+let routeCheck: LeastDeliveryCheck | undefined;
 
 function openBookKey(quote: ApiPerpsQuote) {
   return JSON.stringify([
@@ -1430,12 +1582,59 @@ async function readOpenMinimum(
     const origin = 'error' in reverse ? undefined : readPositiveDecimal(reverse.originAmount);
     // Older backends and some routes only support exact input. Check the typed amount on those routes.
     if (!origin) return { cost, minimum: undefined };
-    minimum = origin.times(cost.sourcePrice);
+    const result = { cost, minimum: origin.times(cost.sourcePrice).plus(cost.feeFromBudget) };
+    // The reverse quote prices the expected output, while an order takes only what the swap guarantees
+    const check = quoteOpenBudget(accountId, address, { ...draft, amount: result.minimum.toFixed() }, asset, limits, {
+      fromAddress, swapSource: source, previewCost: cost,
+    }).catch((err: unknown) => {
+      const guaranteed = readRefusedMinimum(err);
+      if (guaranteed) result.minimum = guaranteed;
+      else logDebugError('readOpenMinimum', err);
+    });
+    await withTimeout(check, OPEN_CHECK_WAIT_MS, undefined);
+    return result;
   } else if (draft.funding !== 'balance') {
     minimum = minimum.plus(PERPS_CCTP_FORWARD_FEE_USDC);
     if (minimum.lt(limits.minOpenDepositUsdc)) minimum = Big(limits.minOpenDepositUsdc);
   }
   return { cost, minimum: minimum.plus(cost.feeFromBudget) };
+}
+
+function readRefusedMinimum(err: unknown) {
+  return err instanceof Error && err.message === 'PerpsAmountTooSmall'
+    ? readPositiveDecimal((err as { minimumAmount?: string }).minimumAmount) : undefined;
+}
+
+/** Whether the order is too small, as against a payment that got no quote */
+function isSizeRefusal(err: unknown): err is Error {
+  return err instanceof Error
+    && ['PerpsAmountTooSmall', 'PerpsOrderTooSmall', 'PerpsOrderSizeRounding', SWAP_AMOUNT_TOO_SMALL]
+      .includes(err.message);
+}
+
+/** Refuses an amount whose least delivery makes no order. Unanswered in time, it leaves the form to the quoted one. */
+async function checkLeastDelivery(key: string, budget: Big, quoteLeast: () => Promise<unknown>) {
+  const known = routeCheck;
+  if (known?.key === key && known.expiresAt > Date.now() && (known.isUnanswered || budget.gte(known.budget))) {
+    await known.settled;
+    if (!known.refusal) return;
+    if (budget.lte(known.budget)) throw known.refusal;
+  }
+
+  const answer = quoteLeast().then(() => true, (err: unknown) => {
+    if (!isSizeRefusal(err)) throw err;
+    check.refusal = err;
+    return true;
+  });
+  const check: LeastDeliveryCheck = {
+    key, budget, expiresAt: Date.now() + OPEN_CHECK_TTL_MS,
+    settled: withTimeout(answer, OPEN_CHECK_WAIT_MS, false).then((isAnswered) => {
+      check.isUnanswered = !isAnswered;
+    }),
+  };
+  routeCheck = check;
+  await check.settled;
+  if (check.refusal) throw check.refusal;
 }
 
 async function getOpenMinimum(accountId: string, draft: ApiPerpsDraftRequest) {
@@ -1459,7 +1658,7 @@ async function getOpenMinimum(accountId: string, draft: ApiPerpsDraftRequest) {
   ]);
   if (!openMinimum || openMinimum.key !== key || openMinimum.expiresAt <= Date.now()) {
     const pending = readOpenMinimum(accountId, address, draft, asset, limits, source, fromAddress);
-    openMinimum = { key, expiresAt: Date.now() + 30_000, pending };
+    openMinimum = { key, expiresAt: Date.now() + OPEN_CHECK_TTL_MS, pending };
     void pending.catch(() => {
       if (openMinimum?.pending === pending) openMinimum = undefined;
     });
@@ -1468,19 +1667,46 @@ async function getOpenMinimum(accountId: string, draft: ApiPerpsDraftRequest) {
 }
 
 /**
+ * An order paid by a token, quoted the way the token pays: through a route, or by `quoteDeposit`, its own swap deposit.
+ * A refused deposit is quoted once more, through a route, when the backend has moved the token there. The refusal of
+ * the route itself is final.
+ */
+async function quoteTokenPayment(
+  accountId: string, draft: ApiPerpsDraftRequest, isReview: boolean, quoteDeposit: () => Promise<ApiPerpsQuote>,
+) {
+  const deposit = draft.depositFrom!;
+  // An increase paid by a swap deposit needs no price, so a form that still lists the token as one sends none
+  const priceUsd = deposit.priceUsd || getTokenById(deposit.tokenId)?.priceUsd;
+  const routed = { ...draft, depositFrom: { ...deposit, priceUsd } };
+  if (await isPerpsRouteDeposit(accountId, deposit)) return quoteRoutedOrder(accountId, routed, isReview);
+
+  try {
+    return await quoteDeposit();
+  } catch (err) {
+    if (!(err instanceof Error) || err.message !== 'PerpsRouteUnavailable' || !canRoutePayFor(draft)
+      || !await hasPerpsDepositMovedToRoute(accountId, deposit)) throw err;
+
+    return quoteRoutedOrder(accountId, routed, isReview);
+  }
+}
+
+/** A route pays for an open from a budget or for an increase, and for no other change of a position */
+function canRoutePayFor(draft: ApiPerpsDraftRequest) {
+  return !draft.close && !draft.leverageOnly && !draft.marginTopUp && !draft.marginTarget
+    && Boolean(draft.editing || draft.amountIncludesFees);
+}
+
+/**
  * An open or an increase paid by a token no swap deposit takes. What the order spends buys the token at its price: the
  * budget of an open, or the dollars an increase adds to the collateral. The token is quoted as a swap to the native
  * coin of its chain, and the order is quoted for what the swap leaves of that coin past the gas reserve, so the
  * position gets less than the typed dollars by the cost of the swap. Nothing is reserved, as the order is built only
- * once the swap delivered. A review also quotes the order at the least the swap may deliver: the least the order is
- * sent for, and an amount whose least delivery makes no order is refused before anything swaps.
+ * once the swap delivered. The order is also quoted at the least the swap may deliver, which a review shows as the
+ * least the order is sent for. The form and the review both refuse an amount whose least delivery makes no order.
  */
 async function quoteRoutedOrder(accountId: string, draft: ApiPerpsDraftRequest, isReview: boolean) {
   const deposit = draft.depositFrom!;
-  if (draft.close || draft.leverageOnly || draft.marginTopUp || draft.marginTarget
-    || (!draft.editing && !draft.amountIncludesFees)) {
-    throw new Error('PerpsUnavailable');
-  }
+  if (!canRoutePayFor(draft)) throw new Error('PerpsUnavailable');
   if (!getIsSupportedChain(deposit.blockchain)) throw new Error('PerpsRequiresMultichainWallet');
   if (!isValidTokenDecimals(deposit.decimals) || !(deposit.priceUsd && deposit.priceUsd > 0)) {
     throw new Error('PerpsIncompleteData');
@@ -1488,6 +1714,7 @@ async function quoteRoutedOrder(accountId: string, draft: ApiPerpsDraftRequest, 
 
   // An increase spends the dollars it adds to the collateral of the position, at the price an edit shows the token by
   let collateral = Big(0);
+  let szDecimals = 0;
   let budget = readPositiveDecimal(draft.amount);
   let tokenPrice = getPerpsOpenTokenPrice(deposit.tokenId, deposit.priceUsd);
   if (draft.editing) {
@@ -1500,6 +1727,7 @@ async function quoteRoutedOrder(accountId: string, draft: ApiPerpsDraftRequest, 
     const position = findPerpsPosition(accountId, asset, positions);
     if (!position) throw new Error('PerpsPositionChanged');
     collateral = Big(position.collateral);
+    szDecimals = asset.szDecimals;
     budget = readSwapIncrease(draft, position);
     tokenPrice = deposit.priceUsd;
   }
@@ -1526,12 +1754,12 @@ async function quoteRoutedOrder(accountId: string, draft: ApiPerpsDraftRequest, 
   });
   if ('error' in route) {
     throw buildPerpsPaymentError(
-      route.error === ROUTE_AMOUNT_TOO_SMALL ? 'PerpsAmountTooSmall' : 'PerpsRouteUnavailable', deposit,
+      route.error === SWAP_AMOUNT_TOO_SMALL ? 'PerpsAmountTooSmall' : 'PerpsRouteUnavailable', deposit,
     );
   }
 
   // The order for `spend` of the coin, out of a delivery of `delivered`
-  const quoteAt = async (spend: string, delivered: string, id: string) => {
+  const quoteAt = async (spend: string, delivered: string, id: string, preview?: PerpsPreviewEstimate) => {
     const amount = Big(spend).times(coinPrice!).round(2, Big.roundDown);
     if (!amount.gt(0)) throw new Error('PerpsAmountTooSmall');
 
@@ -1547,15 +1775,14 @@ async function quoteRoutedOrder(accountId: string, draft: ApiPerpsDraftRequest, 
           priceUsd: coin.priceUsd,
           exactAmount: spend,
         },
-      }, id, id ? undefined : createPerpsPreviewEstimate(accountId, 'draft'), undefined, true);
+      }, id, preview, undefined, true);
     } catch (err) {
       // The user pays with the token, not with the coin it swaps to
       if (err instanceof Error && err.message === 'PerpsRouteUnavailable') {
         throw buildPerpsPaymentError(err.message, deposit);
       }
 
-      const minimum = err instanceof Error && err.message === 'PerpsAmountTooSmall'
-        ? readPositiveDecimal((err as { minimumAmount?: string }).minimumAmount) : undefined;
+      const minimum = readRefusedMinimum(err);
       // The least of the deposit: an increase is refused by the collateral that least addition makes
       const leastCredit = minimum?.minus(collateral);
       if (!leastCredit?.gt(0)) throw err;
@@ -1568,10 +1795,35 @@ async function quoteRoutedOrder(accountId: string, draft: ApiPerpsDraftRequest, 
     }
   };
 
-  const { openFromSwap, increaseFromSwap, ...quote } = await quoteAt(
-    route.spendAmount, route.toAmount, isReview ? crypto.randomUUID() : '',
+  const preview = createPerpsPreviewEstimate(accountId, 'draft');
+  // Skips the pause between the estimates of a form, which would hold back the one shown
+  const quoteLeast = () => quoteAt(
+    route.spendMinAmount, route.toMinAmount, '', { ...preview, estimate: perpsEstimatePosition },
   );
-  const least = isReview ? await quoteAt(route.spendMinAmount, route.toMinAmount, '') : undefined;
+  // The least delivery goes first, as the minimum its refusal names is enough at any delivery
+  let least: ApiPerpsQuote | undefined;
+  const quoteReviewedLeast = () => quoteLeast().catch((err: unknown) => {
+    if (isSizeRefusal(err)) routeCheck = undefined;
+    throw err;
+  });
+  if (isReview) {
+    least = await quoteReviewedLeast();
+  } else {
+    const key = JSON.stringify([
+      accountId, draft.assetId, draft.side, draft.leverage, normalizePerpsSlippage(draft.slippage), deposit.tokenId,
+      // A refusal names the whole collateral to ask for
+      draft.editing && collateral.toFixed(2),
+    ]);
+    await checkLeastDelivery(key, budget, quoteLeast);
+  }
+  const { openFromSwap, increaseFromSwap, ...quote } = await quoteAt(
+    route.spendAmount, route.toAmount, isReview ? crypto.randomUUID() : '', isReview ? undefined : preview,
+  );
+
+  for (let count = 0; least && !isLeastOfRoute(least, quote, route, coinPrice!); count++) {
+    if (count === LEAST_DEPOSIT_RETRIES) throw buildPerpsPaymentError('PerpsRouteUnavailable', deposit);
+    least = await quoteReviewedLeast();
+  }
 
   const routed: ApiPerpsQuote = {
     ...quote,
@@ -1588,8 +1840,8 @@ async function quoteRoutedOrder(accountId: string, draft: ApiPerpsDraftRequest, 
           amountIn: route.spendMinAmount,
           depositAmount: least.paymentAmount,
           orderSize: least.orderSize,
-          notional: least.notional,
-          collateral: least.estimatedCollateral ?? least.collateral,
+          notional: draft.editing ? getLeastIncreasedNotional(quote, least, szDecimals) : least.notional,
+          collateral: getLeastCollateral(quote, least),
         },
       }),
     },
@@ -1599,13 +1851,65 @@ async function quoteRoutedOrder(accountId: string, draft: ApiPerpsDraftRequest, 
   return routed;
 }
 
+/**
+ * Whether the least deposit credits what its share of the route's coin does of the quoted one. The two are quoted one
+ * after another, so a price that moved in between makes a range that the slippage does not explain
+ */
+function isLeastOfRoute(
+  least: ApiPerpsQuote, quote: ApiPerpsQuote, route: ApiFuturesRouteQuote, coinPrice: number,
+) {
+  const part = Big(route.spendMinAmount).div(route.spendAmount);
+  const share = Big(quote.paymentAmount).times(part);
+  const drift = share.minus(least.paymentAmount);
+  // The least deposit pays the fixed cost of a deposit in full, not its share of it. The quote does not tell that cost
+  // apart, so all that the deposit loses of the coin's listed value stands in for it
+  const cost = Math.min(
+    Math.max(0, Number(route.spendAmount) * coinPrice - Number(quote.paymentAmount)), MAX_DEPOSIT_FIXED_COST,
+  );
+  const allowance = share.times(LEAST_DEPOSIT_DRIFT);
+
+  return drift.lte(allowance.plus(Big(1).minus(part).times(cost))) && drift.gte(allowance.times(-1))
+    && Big(least.paymentAmount).lte(quote.paymentAmount);
+}
+
+/** The collateral at the least deposit. An increase adds it to the position the review shows, as each quote reads its own */
+function getLeastCollateral({ previousCollateral }: ApiPerpsQuote, least: ApiPerpsQuote) {
+  const collateral = least.estimatedCollateral ?? least.collateral;
+  if (!previousCollateral || !least.previousCollateral) return collateral;
+
+  return Big(collateral).minus(least.previousCollateral).plus(previousCollateral).toFixed();
+}
+
+/**
+ * The least an increase makes of the position, valued at the reviewed price: what it adds buys fewer lots where the
+ * order fills at the furthest price it is still sent at.
+ */
+function getLeastIncreasedNotional(
+  { referencePrice, previousSize, side, slippage }: ApiPerpsQuote, least: ApiPerpsQuote, szDecimals: number,
+) {
+  if (!referencePrice || !previousSize || !least.referencePrice || !least.orderSize) {
+    throw new Error('PerpsIncompleteData');
+  }
+
+  const furthestMove = side === 'long' ? normalizePerpsSlippage(slippage) : PERPS_REVIEW_PRICE_TOLERANCE;
+  // The two are quoted one after another, each at its own price
+  const spent = Big(least.orderSize).times(least.referencePrice);
+  const added = spent.div(Big(referencePrice).times(Big(1).plus(furthestMove))).round(szDecimals, Big.roundDown);
+  return Big(previousSize).plus(added).times(referencePrice).round(6, Big.roundDown).toFixed();
+}
+
 /** The opening form checks the spending limit without reserving a swap or preparing an order. */
 export async function perpsPreviewOpen(accountId: string, draft: ApiPerpsDraftRequest): Promise<ApiPerpsQuote> {
   const amount = readPositiveDecimal(draft.amount);
   if (!draft.amountIncludesFees || draft.editing || draft.close || !amount) throw new Error('PerpsInvalidAmount');
-  if (draft.depositFrom && await isPerpsRouteDeposit(accountId, draft.depositFrom)) {
-    return quoteRoutedOrder(accountId, draft, false);
-  }
+
+  return draft.depositFrom
+    ? quoteTokenPayment(accountId, draft, false, () => previewDirectOpen(accountId, draft, amount))
+    : previewDirectOpen(accountId, draft, amount);
+}
+
+/** An open paid without a route: by USDC or by a token's own swap deposit */
+async function previewDirectOpen(accountId: string, draft: ApiPerpsDraftRequest, amount: Big): Promise<ApiPerpsQuote> {
   const { depositFrom, funding, leverage, side, slippage } = draft;
   const { address, asset, limits, source, fromAddress, cost, minimum } = await getOpenMinimum(accountId, draft);
   if (funding === 'balance' && hasFollowedOrder(accountId)) {
@@ -1614,8 +1918,7 @@ export async function perpsPreviewOpen(accountId: string, draft: ApiPerpsDraftRe
     if (amount.gt(available)) throw new Error('PerpsInsufficientBalance');
   }
   let depositAmount: string | undefined;
-  // A reverse quote prices the expected output. Within 5% of it, verify the guaranteed output of the actual
-  // input too. This range only controls when to ask for a second quote, never the minimum or allowed slippage.
+  // The shared minimum was quoted for another amount and may be seconds old. Near it, quote the typed amount too.
   if (depositFrom && (!minimum || amount.minus(minimum).abs().lte(minimum.times('0.05')))) {
     const allocation = await quoteOpenBudget(accountId, address, draft, asset, limits, {
       fromAddress, swapSource: source, previewCost: cost,
@@ -1673,6 +1976,7 @@ async function quoteOpenBudget(
   const budget = readPositiveDecimal(draft.amount);
   if (!budget || draft.editing) throw new Error('PerpsInvalidAmount');
 
+  const formMinimum = openMinimum;
   const deposit = draft.depositFrom;
   const { gas, reserve, networkFeeLimit, originNetworkFee, feeFromBudget, sourcePrice, decimals }
     = previewCost ?? await getDepositNetworkCost(accountId, address, budget, draft, {
@@ -1720,6 +2024,8 @@ async function quoteOpenBudget(
     let minimum = minimumCredit.plus(bridgeFee);
     if (bridgeFee && minimum.lt(limits.minOpenDepositUsdc)) minimum = Big(limits.minOpenDepositUsdc);
     if (deposit && gross.gt(0)) minimum = minimum.times(amount).times(sourcePrice).div(gross);
+    // The form must not accept again what its review has refused
+    if (!previewCost && openMinimum === formMinimum) openMinimum = undefined;
     throw Object.assign(new Error('PerpsAmountTooSmall'), { minimumAmount: minimum.plus(feeFromBudget).toFixed() });
   }
   return { ...allocation, ...funding, expiresAt: undefined };
@@ -1985,8 +2291,7 @@ async function estimatePerpsOrder(
     quote.builderFee = estimate.builderFee;
   }
 
-  if (quote.kind === 'reduce' && !size.eq(quote.orderSize!)) throw new Error('PerpsReviewChanged');
-  validatePerpsOrderSize(quote, quote.kind === 'reduce' ? asset : withPerpsMidPx(asset, price), estimate.size);
+  validatePerpsOrderSize(quote, withPerpsMidPx(asset, price), estimate.size);
   if (bookSize && !size.eq(bookSize)) {
     // The book may have moved during the estimate. Only a fill beyond the reviewed limit invalidates it.
     const price = readHyperliquidBookPrice(asset.name, { isBuying, size: estimate.size });
@@ -2181,8 +2486,7 @@ export async function perpsPreviewOrder(
   }
   const preview = createPerpsPreviewEstimate(accountId, 'kind' in request ? request.kind : 'draft');
   if (!('kind' in request) && request.depositFrom) {
-    if (await isPerpsRouteDeposit(accountId, request.depositFrom)) return quoteRoutedOrder(accountId, request, false);
-    return quoteSwapDeposit(accountId, request, '', preview);
+    return quoteTokenPayment(accountId, request, false, () => quoteSwapDeposit(accountId, request, '', preview));
   }
 
   const { address } = await getPerpsWallet(accountId, true);
@@ -2246,12 +2550,12 @@ export async function perpsPrepareOrder(
     && previous.accountId === accountId && previous.assetId === request.assetId
     && previous.spendBudget === request.amount && previous.swapDeposit?.tokenId === request.depositFrom?.tokenId
     ? previous : undefined;
-  // A routed open is started with its swap by `futuresRouteOrderStart`, so its review is not kept for an execution
-  if (!('kind' in request) && request.depositFrom && await isPerpsRouteDeposit(accountId, request.depositFrom)) {
-    return quoteRoutedOrder(accountId, request, true);
-  }
   if (!('kind' in request) && request.depositFrom) {
-    const quote = await quoteSwapDeposit(accountId, request, crypto.randomUUID(), undefined, previousBudget);
+    const quote = await quoteTokenPayment(accountId, request, true, () => (
+      quoteSwapDeposit(accountId, request, crypto.randomUUID(), undefined, previousBudget)
+    ));
+    // A routed open is started with its swap by `futuresRouteOrderStart`, so its review is not kept for an execution
+    if (quote.route) return quote;
     if (quote.spendBudget) quote.openPayment = getPerpsOpenPayment(quote, getTokenById);
     const swapQuoteId = quote.openFromSwap?.swapQuoteId;
     // Execution may have claimed the reservation while the book refresh was in flight
@@ -2278,10 +2582,14 @@ export async function perpsPrepareOrder(
     ? availableOrderBalance(accountId, snapshot.spendableUsdcByDex, asset)
     : undefined;
 
-  const balances = spendableUsdc === undefined ? await readFundingBalances(accountId, address, false) : undefined;
-
   const position = snapshot.positions.find((p) => p.assetId === request.assetId);
   const draft = resolvePerpsTradeIntent(request, position);
+  let balances: FundingBalances | undefined;
+  if (spendableUsdc === undefined) {
+    // A wallet balance that cannot be read must not keep the user in a position
+    balances = isPerpsDraftReleasing({ asset, draft, position })
+      ? { availableUsdc: '0', availableEth: '0' } : await readFundingBalances(accountId, address, false);
+  }
   const depositLimits = snapshot.limits;
   const availableUsdc = balances?.availableUsdc;
   const budget = draft.amountIncludesFees
@@ -2523,6 +2831,8 @@ export interface PerpsOrderRouteHandoff {
   onAccepted: () => void;
   /** The run failed with this error, which the operation it answers keeps only the message of */
   onFailed: (error: unknown) => void;
+  /** The furthest price the user confirmed the order to fill at */
+  worstPrice: string;
 }
 
 /**
@@ -2532,7 +2842,7 @@ export interface PerpsOrderRouteHandoff {
 export function executePerpsRouteOrder(
   accountId: string, enclaveToken: string, quoteId: string, operationId: string, handoff: PerpsOrderRouteHandoff,
 ): Promise<ApiPerpsOperation> {
-  return executeReviewedOrder(accountId, enclaveToken, quoteId, operationId, undefined, handoff);
+  return executeReviewedOrder(accountId, enclaveToken, quoteId, operationId, handoff.worstPrice, handoff);
 }
 
 async function executeReviewedOrder(
@@ -2566,7 +2876,9 @@ async function executeReviewedOrder(
   if (concurrent) return concurrent;
   if (!getIsFuturesAvailable()) throw new Error('PerpsUnsupportedAccount');
   // Another confirmation can have started while resolving the wallet.
-  if (hasBlockingOperation(accountId, { quote }) || !quotes.has(quoteId)) {
+  const canRepeatRouteOrder = !handoff && (quote.kind === 'open' || quote.kind === 'increase');
+  if (hasBlockingOperation(accountId, { quote }) || !quotes.has(quoteId)
+    || (canRepeatRouteOrder && startingRouteOrders.has(`${accountId} ${quote.assetId}`))) {
     throw new Error('PerpsOperationPending');
   }
 
@@ -2585,6 +2897,15 @@ async function executeReviewedOrder(
     ...(handoff && { routeOperationId: handoff.route.operationId }),
   };
   operations.set(operationId, operation);
+  if (canRepeatRouteOrder) {
+    // Read with the market already taken, so a route order that starts meanwhile finds it busy
+    try {
+      if (await hasStoredRouteOrder(accountId, quote.assetId)) throw new Error('PerpsOperationPending');
+    } catch (err) {
+      operations.delete(operationId);
+      throw err;
+    }
+  }
   quotes.delete(quoteId);
   const swapQuoteId = quote.openFromSwap?.swapQuoteId;
   if (swapQuoteId) {
@@ -2637,6 +2958,9 @@ async function executeReviewedOrder(
       || (position && (position.side !== quote.side
         || (position.raw.leverage.type === 'cross') !== quote.isCross
         || position.raw.leverage.value !== quote.previousLeverage))
+      // Margin moved from another device. Funding changes the invested amount by itself
+      || (quote.kind === 'reduce' && !quote.isCross && Big(position!.collateral).minus(position!.funding ?? 0)
+        .minus(quote.previousCollateral!).plus(quote.previousFunding ?? 0).abs().gt('0.01'))
     ) {
       throw new Error('PerpsQuoteExpired');
     }
@@ -2667,7 +2991,7 @@ async function executeReviewedOrder(
     // Past the reviewed worst price the order would not fill; before it, the build's limit keeps to that price
     let slippage = quote.slippage;
     const confirmedPrice = confirmedWorstPrice ?? quote.confirmedWorstPrice;
-    if (confirmedPrice !== undefined && quote.kind === 'open' && quote.spendBudget) {
+    if (confirmedPrice !== undefined && (handoff || (quote.kind === 'open' && quote.spendBudget))) {
       let cap = readPositiveDecimal(confirmedPrice);
       if (!cap || !quote.worstPrice || !quote.referencePrice) throw new Error('PerpsReviewChanged');
       const isBuy = quote.side === 'long';
@@ -2691,8 +3015,7 @@ async function executeReviewedOrder(
       request.needsBuilderApproval = needsBuilderApproval;
       request.buildState = buildState;
       if (buildSlippage === undefined) continue;
-      // A reduction rounds the released margin up to whole lots at the mid, then prices those lots on the book.
-      // Sizing at their average fill instead could drop a lot.
+      // The slippage left to a reduction is counted from the mid, so its build prices the limit from the mid too
       const reducing = quote.kind === 'reduce';
       const price = reducing ? buildAsset.context.midPx ?? buildAsset.context.markPx : quote.referencePrice;
       if (!price || !readPositiveDecimal(price)) throw new Error('PerpsReviewChanged');
@@ -2722,7 +3045,10 @@ async function executeReviewedOrder(
     if (handoff && routeRequest) routeRequest.operation = handoff.claim;
 
     const hooks = {
-      networkFeeLimit: quote.networkFeeLimit,
+      // The swap of a route is done by now, and its review set no limit on the deposit of an increase. A fee that moved
+      // after this quote must not leave the user with the swapped coin and no increase
+      networkFeeLimit: handoff && quote.increaseFromSwap ? undefined : quote.networkFeeLimit,
+      reviewExpiresAt: quote.expiresAt,
       beforeSigning: handoff?.beforeSigning,
       onOriginFeeExceeded: (fee: bigint) => {
         if (quote.swapDeposit) {
@@ -3197,6 +3523,8 @@ function makePerpsOrderRecord(
       spendBudget: quote.spendBudget,
       deposit,
       withdrawalRequestedAmount: operation.withdrawalRequestedAmount,
+      reducedCollateral: quote.kind === 'reduce' && quote.previousCollateral
+        ? Big(quote.previousCollateral).minus(quote.collateral).toFixed() : undefined,
       route,
     }),
   };
@@ -3344,6 +3672,18 @@ function readPerpsFill(filledSize?: string, submittedSize?: string) {
     filledSize: filled ? filledSize : undefined,
     isPartialFill: filled && submitted && filled.lt(submitted) ? true as const : undefined,
   };
+}
+
+/** The most a resumed withdrawal may send. An order that filled in part freed that part of what it asked for */
+function getPerpsWithdrawalLimit(
+  { withdrawalAmount, withdrawalRequestedAmount, submittedSize, result }: Pick<PerpsOrderRecord['order'],
+    'withdrawalAmount' | 'withdrawalRequestedAmount' | 'submittedSize' | 'result'>,
+) {
+  if (withdrawalAmount !== undefined || withdrawalRequestedAmount === undefined) return withdrawalAmount;
+  const { filledSize, isPartialFill } = readPerpsFill(result?.filledSize, submittedSize);
+  return isPartialFill
+    ? Big(withdrawalRequestedAmount).mul(filledSize!).div(submittedSize!).round(6, Big.roundDown).toFixed()
+    : withdrawalRequestedAmount;
 }
 
 function completePerpsOrderRecord(record: PerpsOrderRecord) {
@@ -3501,7 +3841,7 @@ async function withdrawPerpsOrderProceeds(record: PerpsOrderRecord): Promise<Per
   if (!getIsFuturesAvailable()) {
     return stopOperation(record, 'needsAttention', 'withdrawal_failed', 'PerpsUnsupportedAccount', 'withdrawal');
   }
-  const amountUsdc = order.withdrawalAmount ?? order.withdrawalRequestedAmount;
+  const amountUsdc = getPerpsWithdrawalLimit(order);
   if (order.kind === 'reduce' && !(amountUsdc && Big(amountUsdc).gt(PERPS_CCTP_FORWARD_FEE_USDC))) {
     return completePerpsOrderRecord({ ...record, order: { ...order, withdrawalAmount: undefined } });
   }
@@ -3740,6 +4080,7 @@ async function prepareConvertedBalanceDeposit(
     expiresAt: providerPayment.expiresAt,
     fromAddress,
     chain,
+    recheck: () => checkSwapDepositAddress(accountId, address, origin, quoted, amount),
     transfer: { ...transfer, providerPayment, maxFee: fee, realFee: draft.explainedFee?.realFee?.nativeSum },
   });
   return review;
@@ -3783,9 +4124,15 @@ async function submitConvertedBalanceDeposit(
   }
   await readUnifiedDepositState(address);
   if (saved.address !== address || saved.fromAddress !== source) throw new Error('PerpsReviewChanged');
+  // The review may stay open while the address is paid or retired, so the provider is asked again before sending
+  const expiresAt = Math.min(saved.expiresAt, await saved.recheck());
   const { submitTransfer } = await import('./transfer');
-  if (saved.expiresAt <= Date.now()) throw new Error('PerpsQuoteExpired');
-  return submitTransfer(saved.chain, { ...saved.transfer, enclaveToken });
+  if (expiresAt <= Date.now()) throw new Error('PerpsQuoteExpired');
+  return submitTransfer(saved.chain, {
+    ...saved.transfer,
+    providerPayment: { ...saved.transfer.providerPayment, expiresAt },
+    enclaveToken,
+  });
 }
 
 /** A unified balance needs only the CCTP transfer. There is no order to execute or spot-to-perp action to sign. */
@@ -4064,8 +4411,9 @@ export async function perpsPrepareWithdrawal(accountId: string, operationId: str
   const { address } = await getPerpsWallet(accountId, true);
   const record = await readWithdrawalAuthorization(operation, address);
   // Recovery withdraws at most what the order prepared or a reduce released. Only a close without either sweeps.
-  const amountUsdc = record?.order.withdrawalAmount ?? record?.order.withdrawalRequestedAmount
-    ?? operation.withdrawalAmount ?? operation.withdrawalRequestedAmount;
+  const amountUsdc = (record && getPerpsWithdrawalLimit(record.order)) ?? getPerpsWithdrawalLimit({
+    ...operation, submittedSize: operation.submittedOrderSize, result: { filledSize: operation.filledSize },
+  });
 
   const request: ApiPerpsBuildWithdrawalRequest = {
     chain: 'hyperliquid', address, asset: operation.assetId, amountUsdc,
@@ -4151,7 +4499,7 @@ export async function perpsRetryWithdrawal(
     if (!pending && review.hasRecord) throw new Error('PerpsExecutionUnknown');
     if (pending) {
       if (isOperationRunning(operationId)) throw new Error('PerpsOperationPending');
-      const limit = pending.order.withdrawalAmount ?? pending.order.withdrawalRequestedAmount;
+      const limit = getPerpsWithdrawalLimit(pending.order);
       if (limit !== undefined && Big(withdraw.amountUsdc).gt(limit)) throw new Error('PerpsReviewChanged');
       if (pending.order.result?.isPartialFill) operation.error = 'PerpsPartialFill';
       trackPerpsOrderRun(pending, settled.promise);

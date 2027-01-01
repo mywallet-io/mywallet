@@ -67,8 +67,7 @@ public struct KeychainHelper {
         return true
     }()
 
-    /// Crashlytics is the only native channel that reaches the fleet, so each state change is one non-fatal
-    /// report carrying the state, for completion as well as failure.
+    /// Keep one Crashlytics non-fatal per state change independently of transfer telemetry.
     private static func reportMigrationStateIfChanged(_ report: WalletKeychainMigrationReport) {
         let defaults = UserDefaults.standard
         guard report.state != .notApplicable,
@@ -191,13 +190,12 @@ public struct KeychainHelper {
         try WalletKeychainStore.deleteAll(walletStores)
     }
 
-    /// Deletes all wallets and keeps the device's support push token, which the next Agent identity takes over from the
-    /// forgotten one if support still has it there. `supportPush.ts` names the records.
+    /// Keep the installation ID across wallet resets and the support push token for the next Agent identity.
     public static func resetWallets() throws {
         log.info("resetWallets")
         try WalletKeychainStore.deleteAll(
             walletStores,
-            keptSdkRecords: ["agentV2SupportPushToken", "agentV2SupportPushRegisteredToken"]
+            keptSdkRecords: ["clientId", "agentV2SupportPushToken", "agentV2SupportPushRegisteredToken"]
         )
     }
 }

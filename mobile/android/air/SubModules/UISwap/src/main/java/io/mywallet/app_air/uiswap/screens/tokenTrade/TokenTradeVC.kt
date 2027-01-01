@@ -39,8 +39,10 @@ import io.mywallet.app_air.uiswap.BuyWithCardLauncher
 import io.mywallet.app_air.uiswap.screens.cex.SwapSendAddressOutputVC
 import io.mywallet.app_air.uiswap.screens.cex.receiveAddressInput.SwapReceiveAddressInputVC
 import io.mywallet.app_air.uiswap.screens.swap.SwapViewModel
+import io.mywallet.app_air.uiswap.screens.swap.closePasscodeAndGetFrontScreen
 import io.mywallet.app_air.uiswap.screens.swap.confirmSwapRoute
 import io.mywallet.app_air.uiswap.screens.swap.finishSwapRouteStart
+import io.mywallet.app_air.uiswap.screens.swap.helpers.rateWarningMessage
 import io.mywallet.app_air.uiswap.screens.swap.models.SwapEstimateResponse
 import io.mywallet.app_air.uiswap.screens.swap.models.SwapHint
 import io.mywallet.app_air.uiswap.screens.swap.requestCexProviderConsent
@@ -51,7 +53,6 @@ import io.mywallet.app_air.walletbasecontext.localization.LocaleController
 import io.mywallet.app_air.walletbasecontext.logger.Logger
 import io.mywallet.app_air.walletbasecontext.theme.WColor
 import io.mywallet.app_air.walletbasecontext.theme.color
-import io.mywallet.app_air.walletbasecontext.utils.boldSubstring
 import io.mywallet.app_air.walletbasecontext.utils.getDrawableCompat
 import io.mywallet.app_air.walletcontext.WalletContextManager
 import io.mywallet.app_air.walletcontext.utils.CoinUtils
@@ -182,6 +183,8 @@ class TokenTradeVC(
         collectFlow(swapViewModel.eventsFlow, ::onEvent)
 
         updateTheme()
+
+        swapViewModel.onScreenShown()
     }
 
     override fun updateTheme() {
@@ -553,7 +556,7 @@ class TokenTradeVC(
                 if (event.request.shouldShowPriceImpactWarning) {
                     showAlert(
                         title = LocaleController.getString("Warning"),
-                        text = priceImpactWarningMessage(event.request.impact),
+                        text = event.request.rateWarningMessage(),
                         button = LocaleController.getString("Trade"),
                         buttonPressed = { showConfirm(event) },
                         secondaryButton = LocaleController.getString("Cancel"),
@@ -579,8 +582,7 @@ class TokenTradeVC(
             }
 
             is SwapViewModel.Event.SwapRouteFailed -> {
-                if (navigationController?.viewControllers?.lastOrNull() is PasscodeConfirmVC) pop()
-                showAlert(
+                closePasscodeAndGetFrontScreen().showAlert(
                     LocaleController.getString("Error"),
                     event.message ?: MBridgeError.Type.UNKNOWN.toLocalized
                 )
@@ -593,8 +595,7 @@ class TokenTradeVC(
     private fun onSwapComplete(event: SwapViewModel.Event.SwapComplete) {
         if (!event.success) {
             stopAutoConfirmSubmitting()
-            if (navigationController?.viewControllers?.lastOrNull() is PasscodeConfirmVC) pop()
-            showError(event.error)
+            closePasscodeAndGetFrontScreen().showError(event.error)
             return
         }
         if (isSwapDone) return
@@ -745,17 +746,6 @@ class TokenTradeVC(
         navigationController?.push(mfaVC, onCompletion = {
             if (hasPasscodeScreen) navigationController?.removePrevViewControllerOnly()
         })
-    }
-
-    private fun priceImpactWarningMessage(impact: Double?): CharSequence {
-        val impactValueText = LocaleController.getStringWithKeyValues(
-            "The exchange rate is below market value!",
-            listOf(Pair("%value%", "$impact%"))
-        )
-        val hintText = LocaleController.getString(
-            "We do not recommend to perform an exchange, try to specify a lower amount."
-        )
-        return "$impactValueText\n$hintText".boldSubstring(impactValueText)
     }
 
     companion object {

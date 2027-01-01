@@ -1,6 +1,6 @@
-import { Address } from '@ton/core';
 import { sha256 } from 'ethers';
 
+import type { BackendTokenPrices, CompactTokenPrices } from '../transport/types';
 import {
   type ApiChain,
   type ApiCurrencyRates,
@@ -21,14 +21,17 @@ import { isUsableRate } from '../../util/currencyRates';
 import { HOUR, MINUTE } from '../../util/dateFormat';
 import Deferred from '../../util/Deferred';
 import isEmptyObject from '../../util/isEmptyObject';
-import { buildCollectionByKey, isLiteralObject, omit, omitUndefined } from '../../util/iteratees';
+import {
+  buildCollectionByKey, compact, isLiteralObject, omit, omitUndefined,
+} from '../../util/iteratees';
 import { logDebugError } from '../../util/logs';
-import { buildTokenId } from '../../util/tokenId';
+import { buildTokenAddressKey, buildTokenId } from '../../util/tokenId';
 import { tokenRepository } from '../db';
 import { ApiServerError } from '../errors';
 import { isBackendTransportEnabled } from '../transport/config';
 import { callBackendGet, callBackendPost } from './backend';
 import { getHeldTokenIds } from './heldTokens';
+import { pinTokenIdentity } from './tokenIdentity';
 
 import { getBackendTransportSdk } from '../transport/BackendTransportSdk';
 
@@ -46,19 +49,26 @@ type BackendTokenCatalog = {
     isSwapRestricted?: boolean;
   })[];
 };
-type BackendTokenPrices = {
-  catalogVersion: string;
-  prices: Record<string, [number, number | null]>;
-  rates?: ApiCurrencyRates;
-  swapPolicyVersion?: string;
+
+type LoadedTokenCatalog = BackendTokenCatalog & {
+  langCode?: string;
+  /** The number of the request that loaded the catalog */
+  snapshot: number;
 };
-type CompactTokenPrices = Omit<BackendTokenPrices, 'prices'> & {
-  pricesByIndex: (BackendTokenPrices['prices'][string] | null)[];
-  pricesHash: string;
+/** The backend's tokens with the number of the request that loaded their list, `/assets/catalog` or `/assets` */
+type BackendTokenList = {
+  rows: ApiTokenWithMaybePrice[];
+  snapshot: number;
 };
 
-let backendTokenCatalog: (BackendTokenCatalog & { langCode?: string }) | undefined;
-const backendCatalogRequests = new Map<string, Promise<BackendTokenCatalog>>();
+let backendTokenCatalog: LoadedTokenCatalog | undefined;
+const backendCatalogRequests = new Map<string, Promise<LoadedTokenCatalog>>();
+/**
+ * Numbers the requests of the backend's token list, `/assets/catalog` and `/assets`, in the order they start. An older
+ * request may answer after a newer one, so a list asked for later replaces one asked for earlier, never the reverse.
+ */
+let backendTokenListRequestCount = 0;
+let backendTokenCatalogRequest = 0;
 let legacyAssetsUntil = 0;
 let fullPricesUntil = 0;
 /** Set once `/assets/prices` returns `swapPolicyVersion` — swap list is driven by catalog. */
@@ -77,8 +87,16 @@ export type TokenDetailsOptions = {
 
 type TokenDetailsUpdate = Partial<ApiTokenPriceDetails> & Pick<ApiTokenWithPrice, 'tokenId' | 'isPriceFromBackend'>;
 export const tokensPreload = new Deferred();
-/** TokenIds of the last backend catalog, reused when the details are requested outside `updateTokensFromBackend` */
+/**
+ * TokenIds of the last backend catalog, empty until one loads, reused when the details are requested outside
+ * `updateTokensFromBackend`
+ */
 let backendTokenIds = new Set<string>();
+/**
+ * The `snapshot` of the list `backendTokenIds` holds. A call of `updateTokensFromBackend` may use the cached catalog
+ * while another loads a newer one, and either may finish first, so the list of an older request never replaces it.
+ */
+let backendTokenIdsSnapshot = 0;
 let isTokenUpdatePaused = false;
 let arePricesFresh = false;
 // Initial discovery may not cover tokens persisted separately by the client.
@@ -173,9 +191,11 @@ export async function updateTokensFromBackend(
   const { langCode } = options;
   const generation = uiGeneration;
 
-  const tokens = await fetchBackendTokens(langCode, (rates) => {
+  const { rows, snapshot } = await fetchBackendTokens(langCode, (rates) => {
     if (generation === uiGeneration) onCurrencyRates?.(rates);
   });
+  // A row left out must not count as covered by the catalog, or its token would keep an outdated price
+  const tokens = compact(rows.map((row) => pinTokenIdentity(row)));
 
   for (const token of tokens) {
     token.isFromBackend = true;
@@ -184,7 +204,10 @@ export async function updateTokensFromBackend(
 
   await tokensPreload.promise;
 
-  backendTokenIds = new Set(tokens.map((token) => token.tokenId));
+  if (snapshot >= backendTokenIdsSnapshot) {
+    backendTokenIdsSnapshot = snapshot;
+    backendTokenIds = new Set(tokens.map((token) => token.tokenId));
+  }
 
   // A failed top-up must not discard the catalog, which is the part the UI waits for
   const nonBackendTokenDetails = await fetchNonBackendTokenDetails(options).catch((err) => {
@@ -208,6 +231,15 @@ export async function updateTokensFromBackend(
   await update;
 }
 
+/**
+ * A cached token keeps `isFromBackend` after the catalog drops it, so only the last loaded catalog tells a listed one.
+ * A newer list, such as a catalog whose prices fail, may drop the token before an update lists its tokens, so none
+ * counts as listed until one does.
+ */
+export function isTokenInBackendCatalog(tokenId: string) {
+  return backendTokenCatalogRequest <= backendTokenIdsSnapshot && backendTokenIds.has(tokenId);
+}
+
 export function isCatalogDrivenSwapEnabled() {
   return backendSwapPolicyVersion !== undefined;
 }
@@ -218,7 +250,8 @@ export function buildSwapAssetsFromCatalog(
   const result: Record<string, ApiSwapAsset> = {};
   for (const { shouldNotSwap, isSwapRestricted, ...asset } of tokens) {
     if (shouldNotSwap || isSwapRestricted) continue;
-    result[asset.tokenId] = asset;
+    const pinnedAsset = pinTokenIdentity(asset);
+    if (pinnedAsset) result[asset.tokenId] = pinnedAsset;
   }
   return result;
 }
@@ -252,21 +285,18 @@ function decodeCompactPrices(
 export async function fetchBackendTokens(
   langCode?: string,
   onCurrencyRates?: (rates: ApiCurrencyRates | undefined) => void,
-): Promise<ApiTokenWithMaybePrice[]> {
+): Promise<BackendTokenList> {
   if (Date.now() < legacyAssetsUntil) {
     onCurrencyRates?.(undefined);
-    return callBackendGet<ApiTokenWithPrice[]>('/assets', { langCode });
+    return fetchLegacyBackendTokens(langCode);
   }
 
   try {
     let catalog = backendTokenCatalog?.langCode === langCode ? backendTokenCatalog : undefined;
-    const useTransport = isBackendTransportEnabled();
-    const requestCompact = !useTransport && Date.now() >= fullPricesUntil;
-    const pricesRequest = useTransport
-      ? getBackendTransportSdk('mainnet').getAssetsPrices()
-      : callBackendGet<BackendTokenPrices | CompactTokenPrices>(
-        '/assets/prices', requestCompact ? { format: 'compact-v1' } : undefined,
-      );
+    const isOverSocket = isBackendTransportEnabled();
+    // Over the socket, compact prices are asked for only in the token order of a catalog that is already loaded
+    const requestCompact = Date.now() >= fullPricesUntil && (Boolean(catalog) || !isOverSocket);
+    const pricesRequest = fetchPrices(isOverSocket, requestCompact ? 'compact-v1' : undefined, catalog?.version);
 
     const catalogRequest = !catalog ? fetchBackendTokenCatalog(langCode).then(
       (value) => ({ value }),
@@ -292,7 +322,8 @@ export async function fetchBackendTokens(
         isColdRetry = Boolean(catalogRequest);
         // A later poll must not reuse the rejected snapshot if the retry fails.
         if (isColdRetry && backendTokenCatalog === result.value) backendTokenCatalog = undefined;
-        response = await callBackendGet<BackendTokenPrices>('/assets/prices');
+        // A load that began over HTTP ends over HTTP: a socket enabled since may not be connected yet
+        response = await fetchPrices(isOverSocket && isBackendTransportEnabled(), 'full-retry');
       }
     }
     if ('pricesByIndex' in response || !isLiteralObject(response.prices) || !response.catalogVersion) {
@@ -304,7 +335,7 @@ export async function fetchBackendTokens(
 
     if (Date.now() < legacyAssetsUntil) {
       onCurrencyRates?.(undefined);
-      return callBackendGet<ApiTokenWithPrice[]>('/assets', { langCode });
+      return fetchLegacyBackendTokens(langCode);
     }
 
     const catalogResult = catalogRequest ? await catalogRequest : { value: catalog! };
@@ -369,11 +400,13 @@ export async function fetchBackendTokens(
       }));
     }
 
-    return pricedCatalog.flatMap((token) => {
+    const rows = pricedCatalog.flatMap((token) => {
       if (!isWalletCatalogChain(token.chain)) return [];
       // Swap policy flags stay on the catalog swap source, not wallet tokenInfo.
       return [{ ...omit(token, ['shouldNotSwap', 'isSwapRestricted']), chain: token.chain }];
     });
+
+    return { rows, snapshot: catalog.snapshot };
   } catch (err) {
     if (err instanceof ApiServerError && err.statusCode === 404) {
       legacyAssetsUntil = Date.now() + LEGACY_ASSETS_RETRY_DELAY;
@@ -382,8 +415,29 @@ export async function fetchBackendTokens(
     if (Date.now() >= legacyAssetsUntil) throw err;
 
     onCurrencyRates?.(undefined);
-    return callBackendGet<ApiTokenWithPrice[]>('/assets', { langCode });
+    return fetchLegacyBackendTokens(langCode);
   }
+}
+
+function fetchPrices(isOverSocket: boolean, format?: 'compact-v1' | 'full-retry', catalogVersion?: string) {
+  if (isOverSocket) {
+    const transport = getBackendTransportSdk('mainnet');
+    if (format === 'compact-v1') return transport.getAssetsPrices({ format, catalogVersion: catalogVersion! });
+    return transport.getAssetsPrices(format ? { format } : undefined);
+  }
+
+  return callBackendGet<BackendTokenPrices | CompactTokenPrices>(
+    '/assets/prices', format === 'compact-v1' ? { format } : undefined,
+  );
+}
+
+async function fetchLegacyBackendTokens(langCode?: string): Promise<BackendTokenList> {
+  const snapshot = ++backendTokenListRequestCount;
+  // The cached catalog is older than this list, so the first call after the legacy period loads the catalog again
+  backendTokenCatalog = undefined;
+  backendTokenCatalogRequest = snapshot;
+  const rows = await callBackendGet<ApiTokenWithPrice[]>('/assets', { langCode });
+  return { rows, snapshot };
 }
 
 export function getCatalogSwapAssets(): Record<string, ApiSwapAsset> | undefined {
@@ -395,14 +449,19 @@ function isCurrencyRates(rates: unknown): rates is ApiCurrencyRates {
   return isLiteralObject(rates) && Object.keys(CURRENCIES).every((currency) => isUsableRate(rates[currency]));
 }
 
-async function fetchBackendTokenCatalog(langCode: string | undefined, version?: string): Promise<BackendTokenCatalog> {
+async function fetchBackendTokenCatalog(langCode: string | undefined, version?: string): Promise<LoadedTokenCatalog> {
   const key = JSON.stringify([langCode, version]);
   const pending = backendCatalogRequests.get(key);
   if (pending) return pending;
 
+  const snapshot = ++backendTokenListRequestCount;
   const request = callBackendGet<BackendTokenCatalog>('/assets/catalog', { langCode }).then((catalog) => {
-    backendTokenCatalog = { ...catalog, langCode };
-    return backendTokenCatalog;
+    const result = { ...catalog, langCode, snapshot };
+    if (snapshot > backendTokenCatalogRequest) {
+      backendTokenCatalogRequest = snapshot;
+      backendTokenCatalog = result;
+    }
+    return result;
   });
   backendCatalogRequests.set(key, request);
   try {
@@ -432,7 +491,8 @@ export async function fetchNonBackendTokenDetails(
 
   const details = await fetchBackendTokenDetails(requestedTokens.map((token) => token.tokenId), langCode);
   const detailsByTokenId = buildCollectionByKey(details, 'tokenId');
-  const updates: TokenDetailsUpdate[] = [...details];
+  // A newer catalog can start pricing a token while its details request is in flight
+  const updates: TokenDetailsUpdate[] = details.filter(({ tokenId }) => !backendTokenIds.has(tokenId));
   // A successful omission releases price ownership without discarding the last quote. Failed requests never get here.
   for (const { tokenId, isPriceFromBackend } of requestedTokens) {
     if (isPriceFromBackend && !backendTokenIds.has(tokenId) && detailsByTokenId[tokenId]?.priceUsd === undefined) {
@@ -463,21 +523,28 @@ export async function updateTokens(
   for (const { tokenId, ...details } of tokenDetails ?? []) {
     const cachedToken = tokensCache.byTokenId[tokenId] as ApiTokenWithPrice | undefined;
     if (cachedToken) {
-      const token = {
+      const token = pinTokenIdentity({
         ...cachedToken,
         ...details,
         ...(details.priceUsd !== undefined && { isPriceFromBackend: true }),
-      };
+      });
+      if (!token) continue;
+
       cacheToken(token);
       tokensForDb.push(token);
       if (details.priceUsd !== undefined) unpricedTokenIds.delete(tokenId);
     }
   }
 
-  for (const token of tokens) {
+  for (const row of tokens) {
+    // Before the merge, which would put the cached address over the one of the row
+    const token = pinTokenIdentity(row);
+    if (!token) continue;
+
     const { tokenId } = token;
     const cachedToken = tokensCache.byTokenId[tokenId] as ApiTokenWithPrice | undefined;
-    const mergedToken = mergeTokenWithCache(token, detailsByTokenId, cachedToken);
+    const mergedToken = pinTokenIdentity(mergeTokenWithCache(token, detailsByTokenId, cachedToken));
+    if (!mergedToken) continue;
 
     if (cachedToken === undefined) {
       shouldSendUpdate = true;
@@ -510,7 +577,7 @@ export async function updateTokens(
  * image through different proxies, and taking each in turn would swap the icon on every update.
  */
 export async function updateOffCatalogTokens(tokens: ApiTokenWithMaybePrice[], sendUpdate?: NoneToVoidFunction) {
-  const changedTokens = tokens.filter((token) => {
+  const changedTokens = compact(tokens.map((token) => pinTokenIdentity(token))).filter((token) => {
     const cachedToken = tokensCache.byTokenId[token.tokenId] as ApiTokenWithPrice | undefined;
     if (!cachedToken) return true;
     // The catalog lacks the token program, which a transfer of a Solana Token-2022 token needs, and the code hash of a
@@ -710,11 +777,4 @@ export async function updateFetchedTokens(tokens: Omit<ApiTokenWithMaybePrice, '
   await updateTokens(tokensWithTokenIds, sendUpdate, undefined, shouldSendUpdate);
 
   return tokensWithTokenIds;
-}
-
-function buildTokenAddressKey(address: string) {
-  if (Address.isFriendly(address) || Address.isRaw(address)) {
-    return Address.parse(address).toString({ bounceable: true, testOnly: false, urlSafe: true });
-  }
-  return address.startsWith('0x') ? address.toLowerCase() : address;
 }

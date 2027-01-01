@@ -426,9 +426,11 @@ Minimum Received: Мінімально отримаєте
 Slippage: Прослизання
 $swap_from_to: Обміняти %from% %icon% %to%
 The exchange rate is below market value!: Курс обміну на %value% нижче за ринкову вартість!
+The exchange rate is above market value!: Курс обміну на %value% вище за ринкову вартість!
 Invalid Pair: Обмін недоступний
 Unsupported Pair: Непідтримувана пара
 We do not recommend to perform an exchange, try to specify a lower amount.: Не рекомендуємо виконувати обмін, спробуйте вказати меншу суму.
+The price of one of the tokens may be wrong. Make sure that both tokens are genuine.: Ціна одного з токенів може бути хибною. Переконайтеся, що обидва токени справжні.
 $swap_minimum_received_tooltip1: Це найменша кількість нових токенів, яку ви отримаєте від цього обміну, враховуючи поточні умови ринку, допустиме прослизання і потенційний вплив на ціну.
 $swap_minimum_received_tooltip2: Це очікуване мінімальне значення, але, якщо умови сильно зміняться під час обробки вашого обміну, підсумкова сума може бути меншою.
 $swap_price_impact_tooltip1: Це показує, наскільки ваша угода може змінити ціну токена.
@@ -2680,9 +2682,8 @@ $agent_news_all_caught_up: "🎉 Ви прочитали все нове"
 $news_explore: "Новини крипторинку та зведення"
 "PerpsAddingAmount": "Поповнюємо на %amount%"
 "PerpsAddingToBalance": "На баланс ф’ючерсів, зазвичай за кілька хвилин."
-"PerpsRiskDisclosure": "Risk Disclosure"
-"PerpsRiskDisclosureDescription": "Trading futures with leverage involves risk. Your position may be liquidated, and you could lose the entire amount you put in."
-"PerpsRiskDisclosureUnderstand": "I understand the risks."
+"PerpsRiskDisclosure": "Попередження про ризики"
+"PerpsRiskDisclosureDescription": "Кредитне плече збільшує як прибутки, так і збитки. Вашу позицію може бути ліквідовано."
 "PerpsRiskDisclosureUSPerson": "I confirm that I am not a U.S. Person (as defined in Regulation S under the U.S. Securities Act of 1933), nor am I located in the United States, or acting on behalf of or for the account or benefit of a U.S. Person."
 "$perps_status_close_only": "Ф’ючерси обмежені у вашому регіоні"
 "$perps_status_restricted": "Ф’ючерси недоступні у вашому регіоні"
@@ -2744,9 +2745,6 @@ $news_explore: "Новини крипторинку та зведення"
 "New to Futures?": "Вперше у ф’ючерсах?"
 "See how it works in under 1 minute.": "Дізнайтеся, як це працює, менш ніж за хвилину."
 "How Futures Work": "Як працюють ф’ючерси"
-"$perps_consent_feature_leverage": "Кредитне плече збільшує як прибутки, так і збитки."
-"$perps_consent_feature_liquidation": "Вашу позицію може бути ліквідовано."
-"$perps_consent_feature_availability": "Торгівля ф’ючерсами доступна не в усіх регіонах."
 "Opening %leverage% %side% %asset%": "Відкриваємо %leverage% %side% %asset%"
 "%leverage% %side% %asset% Opened": "Відкрито %leverage% %side% %asset%"
 "Position Didn't Open": "Позицію не відкрито"
@@ -2764,7 +2762,7 @@ Play: Відтворити
 Pause: Пауза
 "$agent_support_attach": "Прикріпити фото або відео"
 "$agent_support_logs_requested": "Підтримка запросила логи застосунку"
-"$agent_support_logs_explanation": "Логи містять відомості про застосунок і пристрій, ідентифікатори акаунтів і дії в застосунку. Секретної фрази та ключів у них немає."
+"$agent_support_logs_explanation": "Логи можуть містити повні адреси всіх ваших гаманців, прив’язані домени, адресу Telegram MFA, а також ваш ID, ім’я та ім’я користувача в Telegram. У логах також є відомості про застосунок і пристрій, ID акаунтів і дії в застосунку. Секретної фрази та приватних ключів у них немає."
 "$agent_support_logs_share": "Надіслати логи"
 "$agent_support_logs_shared": "Логи надіслано"
 "$agent_support_logs_file": "Файл логів"
@@ -2985,6 +2983,7 @@ Open Saved Wallets: Відкрити збережені гаманці
 $agent_snow_start: "Нехай іде сніг"
 $agent_snow_stop: "Зупини сніг"
 $swap_safety_check_failed: "Обмін заблоковано з міркувань безпеки. Кошти не надіслано."
+$domain_other_chain_address_warning: "%domain% не має адреси в мережі %chain%, тому використовується адреса з мережі %address_chain%. Переконайтеся, що отримувач має до неї доступ у цій мережі."
 $year_recap_banner_title: "Підсумки вашого %year% року"
 $year_recap_banner_text: "Обміни, перекази, стейкінг і не тільки."
 $year_recap_banner_button: "Переглянути"
@@ -3040,3 +3039,14 @@ $import_discovery_incomplete: "Під час імпорту не відпові�
 push_year_recap_title: "Підсумки вашого %year% року"
 push_year_recap_body: "Обміни, перекази, стейкінг і не тільки."
 "PerpsOrderNotSigned": "Ордер не підписано: його дані не пройшли перевірку. Нічого не надіслано."
+
+Wallet Recovery: "Відновлення гаманців"
+$wallet_selection_unavailable: "Не вдалося визначити, який гаманець було обрано. Спробуйте ще раз або відкрийте «Відновлення гаманців»."
+"Another Key Can Spend Your Funds": "Інший ключ може витрачати ваші кошти"
+"$other_key_warning_text": "Власник іншого ключа може надсилати ваші кошти в мережі %chain% **без вашого підтвердження**. Якщо ви цього не налаштовували, переведіть їх на гаманець із новими секретними словами."
+"$perps_risk_disclosure_consent": "Продовжуючи, ви приймаєте ці ризики, погоджуєтеся з нашими %terms% і підтверджуєте, що не є особою США та не перебуваєте у США чи іншому регіоні з обмеженнями."
+"$perps_risk_disclosure_terms": "умовами\u00A0використання"
+Agree and Continue: Погодитися та продовжити
+Step %number%: Крок %number%
+Starts after step %number%: Почнеться після кроку %number%
+$swap_route_step_note: "Точні суми, комісія та посилання на транзакції з'являться, коли крок почнеться."

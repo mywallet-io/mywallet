@@ -28,6 +28,7 @@ import {
   APP_NAME,
   BASE_URL,
   BRILLIANT_API_BASE_URL,
+  ENS_GATEWAY_URL,
   EVM_MAINNET_RPC_URL,
   EVM_TESTNET_RPC_URL,
   EXTENSION_DESCRIPTION,
@@ -148,6 +149,9 @@ const cspConnectSrcHosts = Array.from(new Set([
   UTXO_TESTNET_RPC_URL,
   UTXO_MAINNET_RPC_URL.replace(/^http(s?):/, 'ws$1:'),
   UTXO_TESTNET_RPC_URL.replace(/^http(s?):/, 'ws$1:'),
+  // The release repository of Gram Wallet does not accept this host in the CSP yet, so its web resolves only the ENS
+  // domains stored on Ethereum
+  ...(IS_GRAMWALLET ? [] : [ENS_GATEWAY_URL]),
 
   ...(includePerpsInCsp ? [new URL(HYPERLIQUID_INFO_URL).origin, new URL(HYPERLIQUID_WS_URL).origin] : []),
   ...(IS_PERPS_SUPPORTED && IS_NEAR_INTENTS_DEPOSIT_SUPPORTED ? [new URL(NEAR_INTENTS_STATUS_URL).origin] : []),
@@ -258,6 +262,7 @@ const ENV_DEFAULTS = {
   IS_EXPLORER: 'false',
   IS_HEADLESS: '', // Empty string for the same reason as IS_EXTENSION above
   WITH_TEST_IDS: '0',
+  WEB_E2E_TOKEN_IMAGES: '0',
   SWAP_FEE_ADDRESS: '',
   DIESEL_ADDRESS: '',
   GIVEAWAY_CHECKIN_URL: '',
@@ -370,11 +375,13 @@ export default defineConfig(({ command, mode }) => {
 
     build: {
       // Binary data is loaded with `fetch`, and the CSP `connect-src` rule blocks the `data:` URL that an inlined
-      // asset becomes, so small `.bin` files stay separate files. The account button backgrounds stay separate as well:
+      // asset becomes, so small `.bin` files stay separate files, and so do the animations in the extension, whose CSP
+      // covers the worker that loads them. The account button backgrounds stay separate as well:
       // `card-image` names them in three modules, each JPEG twice, and every name would carry its own copy of the file
       // into the stylesheet that blocks the first render.
       assetsInlineLimit: (file: string) => (
-        file.endsWith('.bin') || /\/account_button(_gramwallet)?_bg(@2x)?\.(jpg|avif)$/.test(file) ? false : undefined
+        file.endsWith('.bin') || (IS_EXTENSION && file.endsWith('.tgs'))
+        || /\/account_button(_gramwallet)?_bg(@2x)?\.(jpg|avif)$/.test(file) ? false : undefined
       ),
       rolldownOptions: {
         input: { main: path.resolve(ROOT_DIR, 'src/index.html') },

@@ -4,11 +4,11 @@ import type { Vec3 } from '../glass/math';
 import type { GlassMesh } from '../glass/mesh';
 import type { GlassTint } from '../glass/surfaces';
 
-import { pause } from '../../../util/schedulers';
 import { scale3, smoothstep } from '../glass/math';
 import { createBall, createCylinder, createSheet } from '../glass/mesh';
 import { createPose } from '../glass/pose';
 import { SURFACES, TINTS } from '../glass/surfaces';
+import { inWorkshop } from '../glass/workshop';
 
 const POLE_HEIGHT = 92;
 const POLE_RADIUS = 4;
@@ -33,18 +33,27 @@ const WAVE_SLANT = 0.45;
 /** Shapes of the cloth in one period of its wave */
 const WAVE_STEPS = 60;
 
+interface FlagParts {
+  pole: GlassMesh;
+  knob: GlassMesh;
+}
+
+const makeCloth = inWorkshop('flagCloth', (step: number, side: number) => Promise.resolve(createCloth(step, side)));
+
+export function makeFlagParts(): FlagParts {
+  return { pole: createCylinder(0.36), knob: createBall() };
+}
+
 /**
  * A flag on a pole that flies to `side`, 1 for the right and -1 for the left. `logo` is a square picture with a white
  * logo on blue, whose white is printed on it.
  */
-export function createFlag(side: 1 | -1, logo?: GlassPicture) {
-  const pole = createCylinder(0.36);
-  const knob = createBall();
+export function createFlag({ pole, knob }: FlagParts, side: 1 | -1, logo?: GlassPicture) {
   /** The cloth at each step of its wave */
   const cloths: GlassMesh[] = [];
 
   function getCloth(step: number) {
-    cloths[step] ??= createCloth(step / WAVE_STEPS, side);
+    cloths[step] ??= createCloth(step, side);
 
     return cloths[step];
   }
@@ -53,14 +62,16 @@ export function createFlag(side: 1 | -1, logo?: GlassPicture) {
     /** Makes the shapes of the cloth ahead of the wave */
     async load() {
       for (let step = 0; step < WAVE_STEPS; step++) {
-        await pause(0);
-        getCloth(step);
+        if (cloths[step]) continue;
+        const cloth = await makeCloth(step, side);
+        // The page can have needed it in the meantime
+        cloths[step] ??= cloth;
       }
     },
 
     /** The flag stands on `foot` */
     addTo(frame: GlassFrame, moment: GlassMoment, foot: Vec3, scale: number) {
-      const pose = createPose(foot, { roll: side * (1.5 * moment.sway(4) - 3), scale });
+      const pose = createPose(foot, { roll: -3 * side, scale });
       const step = Math.floor(Math.max(0, moment.time) / WAVE_PERIOD * WAVE_STEPS) % WAVE_STEPS;
       // Its edge is inside the pole all the way down
       const hoist = createPose([side * 1.5, POLE_HEIGHT - 6 - CLOTH_HEIGHT / 2, 0], { yaw: -14 * side });
@@ -88,10 +99,12 @@ export function createFlag(side: 1 | -1, logo?: GlassPicture) {
 }
 
 /**
- * The cloth bent by waves at `phase` from 0 to 1, which gather from the pole on and lean as the cloth hangs. It faces
- * the viewer, and its measures are in halves of the logo.
+ * The cloth bent by waves at a `step` of their period, which gather from the pole on and lean as the cloth hangs. It
+ * faces the viewer, and its measures are in halves of the logo.
  */
-function createCloth(phase: number, side: number) {
+function createCloth(step: number, side: number) {
+  const phase = step / WAVE_STEPS;
+
   return createSheet({ rows: 64, sides: 56, thickness: CLOTH_THICKNESS / (LOGO_SIZE / 2) }, (across, along) => {
     const distance = along * CLOTH_WIDTH;
     const turn = 2 * Math.PI * (distance / WAVE_LENGTH - phase);

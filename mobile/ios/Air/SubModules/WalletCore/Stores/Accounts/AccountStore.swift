@@ -15,6 +15,7 @@ import GRDB
 import Dependencies
 import Perception
 import WalletCoreTypes
+import WReachability
 
 private let log = Log("AccountStore")
 private let NOTIFICATIONS_RESET_TIMEOUT: Duration = .seconds(3)
@@ -23,8 +24,9 @@ private let _popularWalletVersionTitles: Set<String> = ["v3R1", "v3R2", "v4R2", 
 /// Sends account activation to the SDK: redirects polling and updates the SDK-side current account
 private func sendSdkActivation(accountId: String) async throws {
     let timestamps = await ActivityStore.getNewestActivityTimestamps(accountId: accountId)
+    try Task.checkCancellation()
     if timestamps?.nilIfEmpty == nil {
-        Log.api.info("No newestTransactionsByTokenId for \(accountId, .public), loading will be slow")
+        Log.api.info("No newestTransactionsByTokenId, loading will be slow")
     }
     try await Api.activateAccount(accountId: accountId, newestActivityTimestamps: timestamps)
 }
@@ -42,8 +44,20 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
         self._db = db
     }
 
+    @TaskLocal static var sendActivation: @Sendable (String) async throws -> Void = sendSdkActivation
+
+    private struct AccountSelection {
+        var savedId: String?
+        var pendingId: String?
+        var unannouncedActivationIsNew: Bool?
+        var needsRetry = false
+        var revision = 0
+
+        var id: String? { pendingId ?? savedId }
+    }
+
     private var _accountsById: UnfairLock<[String: MAccount]> = .init(initialState: [:])
-    private let _accountSelection: UnfairLock<(id: String?, revision: Int)> = .init(initialState: (nil, 0))
+    private let _accountSelection = UnfairLock(initialState: AccountSelection())
     private let _walletVersionsData: UnfairLock<MWalletVersionsData?> = .init(initialState: nil)
     private let _updatingActivitiesAccountIds: UnfairLock<Set<String>> = .init(initialState: [])
     private let _updatingBalanceAccountIds: UnfairLock<Set<String>> = .init(initialState: [])
@@ -54,8 +68,9 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
     /// backend applies them in order, and reads the token, the selection and the wallets when it runs.
     private let _notificationsUpdate: UnfairLock<Task<Void, Never>?> = .init(initialState: nil)
     @MainActor private var notificationRevision = 0
+    @MainActor private var clearingReachability: Reachability?
     private let sdkActivationRelay = SdkActivationRelay { accountId in
-        try await sendSdkActivation(accountId: accountId)
+        try await _AccountStore.sendActivation(accountId)
     }
     private let interactiveCommitDebouncer = Debouncer(delay: .seconds(0.45))
     
@@ -88,11 +103,26 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
     public private(set) var accountId: String? {
         get { _accountSelection.withLock { $0.id } }
         set {
-            withMutation(keyPath: \._accountSelection) {
-                _accountSelection.withLock { selection in
-                    if selection.id != newValue {
-                        selection = (newValue, selection.revision + 1)
-                    }
+            updateSelection {
+                $0.savedId = newValue
+                $0.pendingId = nil
+                $0.unannouncedActivationIsNew = nil
+                $0.needsRetry = false
+            }
+        }
+    }
+
+    public var needsStartupSelectionRetry: Bool {
+        _accountSelection.withLock { $0.needsRetry }
+    }
+
+    private func updateSelection(_ change: @Sendable (inout AccountSelection) -> Void) {
+        withMutation(keyPath: \._accountSelection) {
+            _accountSelection.withLock { selection in
+                let previousId = selection.id
+                change(&selection)
+                if selection.id != previousId {
+                    selection.revision += 1
                 }
             }
         }
@@ -100,8 +130,9 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
 
     /// Tests whether the wallet has stayed selected, including during debounced interactive switches.
     public func trackAccountSelection() -> @Sendable () -> Bool {
-        let revision = _accountSelection.withLock { $0.revision }
-        return { self._accountSelection.withLock { $0.revision == revision } }
+        let selection = _accountSelection
+        let revision = selection.withLock { $0.revision }
+        return { selection.withLock { $0.revision == revision } }
     }
 
     public internal(set) var walletVersionsData: MWalletVersionsData? {
@@ -158,46 +189,24 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
         }
     }
 
-    private var currentAccountIdObservation: Task<Void, Never>?
     private var accountsObservation: Task<Void, Never>?
 
-    func use(db: any DatabaseWriter) throws {
+    @MainActor func use(db: any DatabaseWriter) throws {
         self._db = db
         loadOrderedAccountIds()
 
         let accounts = try db.read { db in
             try MAccount.fetchAll(db)
         }
-        let currentAccountId: String?
-        do {
-            currentAccountId = try db.read { db in
-                try String.fetchOne(db, sql: "SELECT current_account_id FROM common")
-            }
-        } catch {
-            log.fault("failed to load current_account_id during startup: \(error, .public). will continue with account fallback if possible")
-            currentAccountId = nil
-        }
         updateFromDb(accounts: accounts)
-        updateFromDb(currentAccountId: currentAccountId)
-        persistFallbackCurrentAccountIdIfNeeded(preferredAccountId: currentAccountId, db: db)
+        restoreCurrentAccountId()
 
-        let currentAccountObservation = ValueObservation.tracking { db in
-            try String.fetchOne(db, sql: "SELECT current_account_id FROM common")
-        }
-        currentAccountIdObservation = Task { [weak self] in
-            do {
-                for try await accountId in currentAccountObservation.values(in: db) {
-                    try Task.checkCancellation()
-                    self?.updateFromDb(currentAccountId: accountId)
-                }
-            } catch {
-                log.error("\(error)")
-            }
-        }
-
+        // After bootstrap this store owns selection writes. Replaying them from a database
+        // observation can replace a newer swipe while it is waiting to commit.
         let accountsValueObservation = ValueObservation.tracking { db in
             try MAccount.fetchAll(db)
         }
+        // Check cancellation and apply each snapshot on the same actor as clean(), which releases the database.
         accountsObservation = Task { [weak self] in
             do {
                 for try await accounts in accountsValueObservation.values(in: db) {
@@ -212,20 +221,7 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
         WalletCoreData.add(eventObserver: self)
     }
 
-    private func updateFromDb(currentAccountId: String?) {
-        let resolvedAccountId = resolveCurrentAccountId(preferredAccountId: currentAccountId)
-        if currentAccountId == nil, let resolvedAccountId {
-            log.fault("current_account_id missing, using fallback account \(resolvedAccountId, .public)")
-        } else if let currentAccountId, let resolvedAccountId, currentAccountId != resolvedAccountId {
-            log.fault("current_account_id is invalid, using fallback account \(resolvedAccountId, .public) instead of \(currentAccountId, .public)")
-        }
-        // The observation also echoes values `activateAccount` just wrote; skipping same-value sets keeps observers from re-firing
-        if self.accountId != resolvedAccountId {
-            self.accountId = resolvedAccountId
-        }
-    }
-
-    private func updateFromDb(accounts: [MAccount]) {
+    @MainActor private func updateFromDb(accounts: [MAccount]) {
         var accountsById: [String: MAccount] = [:]
         for account in accounts {
             accountsById[account.id] = account
@@ -241,8 +237,9 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
             self.orderedAccountIds = orderedAccountIds
             saveOrderedAccountIds()
         }
-        if accountId == nil || accountId.flatMap({ accountsById[$0] }) == nil {
-            accountId = resolveCurrentAccountId(preferredAccountId: nil)
+        // Only a removal can change the selection here. A nil ID may be waiting for Retry.
+        if let accountId, accountsById[accountId] == nil {
+            self.accountId = resolveCurrentAccountId(preferredAccountId: nil)
         }
     }
 
@@ -253,7 +250,7 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
         {
             return preferredAccountId
         }
-        for accountId in orderedAccountIds where accountsById[accountId]?.isTemporaryView != true {
+        for accountId in orderedAccountIds where accountsById[accountId]?.isTemporaryView == false {
             return accountId
         }
         return accountsById.values
@@ -263,73 +260,114 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
             .first
     }
 
-    private func persistFallbackCurrentAccountIdIfNeeded(preferredAccountId: String?, db: any DatabaseWriter) {
-        guard let fallbackAccountId = resolveCurrentAccountId(preferredAccountId: preferredAccountId),
-              shouldPersistFallbackCurrentAccountId(preferredAccountId: preferredAccountId, fallbackAccountId: fallbackAccountId)
-        else {
+    public func retryStartupSelection() async {
+        guard needsStartupSelectionRetry else { return }
+        restoreCurrentAccountId()
+    }
+
+    private func restoreCurrentAccountId() {
+        let revision = _accountSelection.withLock { $0.revision }
+        let restored: String?
+        do {
+            restored = try readStartupSelection(db: db)
+        } catch {
+            log.fault("failed to restore the saved wallet selection")
+            updateSelection { selection in
+                guard selection.revision == revision else { return }
+                selection.savedId = nil
+                selection.needsRetry = true
+            }
             return
         }
-        Task {
-            do {
-                try await db.write { db in
-                    try db.execute(
-                        sql: "UPDATE common SET current_account_id = ?",
-                        arguments: [fallbackAccountId]
-                    )
-                }
-            } catch {
-                log.error("failed to persist fallback current_account_id: \(error, .public)")
-            }
+        updateSelection { selection in
+            guard selection.revision == revision else { return }
+            selection.savedId = restored
+            selection.needsRetry = false
         }
     }
 
-    private func shouldPersistFallbackCurrentAccountId(preferredAccountId: String?, fallbackAccountId: String) -> Bool {
-        guard let preferredAccountId else {
-            return true
+    private func readStartupSelection(db: any DatabaseWriter) throws -> String? {
+        let saved = try db.read { try $0.savedAccountId() }
+        guard let resolved = resolveCurrentAccountId(preferredAccountId: saved) else { return nil }
+        guard resolved != saved else { return saved }
+
+        // Only repair the value we read. A concurrent choice must win, and a failed repair
+        // must never turn the proposed wallet into the active one.
+        return try db.write { db in
+            try db.execute(
+                sql: "UPDATE common SET current_account_id = ? WHERE id = ? AND current_account_id IS ?",
+                arguments: [resolved, SINGLETON_TABLE_ROW_ID, saved]
+            )
+            if db.changesCount == 1 { return resolved }
+            guard let latest = try db.savedAccountId(),
+                  latest != saved, self.accountsById[latest]?.isTemporaryView == false else {
+                throw AccountSelectionError.notSaved
+            }
+            return latest
         }
-        guard preferredAccountId != fallbackAccountId else {
-            return false
-        }
-        guard let preferredAccount = accountsById[preferredAccountId] else {
-            return true
-        }
-        return preferredAccount.isTemporaryView
     }
-    
+
     // MARK: - Current account
 
-    /// Makes the account current, persists the choice, and notifies observers without waiting for
-    /// the SDK. The SDK-side activation — which redirects polling and the SDK's own current account —
-    /// is forwarded through `sdkActivationRelay` in the background and retried on failure, so the
-    /// switch itself never waits on the bridge and can only fail locally.
+    @MainActor
+    public func activateStartupAccount() -> MAccount? {
+        guard !needsStartupSelectionRetry, let account else { return nil }
+        sdkActivationRelay.requestActivation(accountId: account.id)
+        WalletCoreData.notifyAccountChanged(to: account, isNew: false)
+        return account
+    }
+
+    /// The SDK redirects polling in the background once the selection has been saved.
     @discardableResult
     public func activateAccount(accountId: String, isNew: Bool = false) async throws -> MAccount {
         displayLog("activateAccount \(accountId)")
         let account = try await accountForActivation(accountId: accountId)
-
         interactiveCommitDebouncer.cancel()
-        let previousAccountId = self.accountId
-        self.accountId = accountId
-        sdkActivationRelay.requestActivation(accountId: accountId)
+        try await commitActivation(account: account, isNew: isNew)
+        return account
+    }
+
+    @MainActor
+    private func commitActivation(account: MAccount, isNew: Bool, isAlreadyActiveInSdk: Bool = false) async throws {
+        guard !needsStartupSelectionRetry else { throw AccountSelectionError.notSaved }
+        if accountId != account.id {
+            updateSelection { $0.pendingId = account.id }
+        }
+        let isCurrent = trackAccountSelection()
+        let selection = _accountSelection
         do {
             try await db.write { db in
-                try db.execute(sql: "UPDATE common SET current_account_id = ?", arguments: [accountId])
+                guard isCurrent() else { throw CancellationError() }
+                try db.saveAccountId(account.id)
+                // Commit callbacks run in SQLite write order. A newer swipe may already be
+                // visible when this task resumes, but its rollback target is now this wallet.
+                db.afterNextTransaction { _ in
+                    selection.withLock { state in
+                        guard state.pendingId != nil else { return }
+                        state.savedId = account.id
+                        state.unannouncedActivationIsNew = isNew
+                    }
+                }
             }
         } catch {
-            // Roll back the unpersisted switch so observers, the SDK, and persistence agree on the
-            // previous account again — unless a newer switch already took over
-            if self.accountId == accountId {
-                self.accountId = previousAccountId
-                if let previousAccountId {
-                    sdkActivationRelay.requestActivation(accountId: previousAccountId)
+            if isCurrent() {
+                let (savedId, unannouncedIsNew) = selection.withLock { ($0.savedId, $0.unannouncedActivationIsNew) }
+                accountId = savedId
+                if let accountId {
+                    sdkActivationRelay.requestActivation(accountId: accountId)
+                }
+                if let isNew = unannouncedIsNew, let restored = self.account {
+                    WalletCoreData.notifyAccountChanged(to: restored, isNew: isNew)
                 }
             }
             throw error
         }
-        Task.detached {
-            WalletCoreData.notifyAccountChanged(to: account, isNew: isNew)
+        guard isCurrent() else { throw CancellationError() }
+        accountId = account.id
+        if !isAlreadyActiveInSdk {
+            sdkActivationRelay.requestActivation(accountId: account.id)
         }
-        return account
+        WalletCoreData.notifyAccountChanged(to: account, isNew: isNew)
     }
 
     func accountForActivation(accountId: String) async throws -> MAccount {
@@ -363,30 +401,27 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
     /// update right away — and commits the switch (persistence, `.accountChanged`, SDK activation)
     /// after a short debounce, so a swipe passing several accounts commits only the one it settles
     /// on. A direct `activateAccount` call supersedes a pending commit.
+    @MainActor
     public func activateAccountInteractively(accountId: String) {
         displayLog("activateAccountInteractively \(accountId)")
         guard accountsById[accountId] != nil else {
             log.error("cannot interactively activate missing account \(accountId, .public)")
             return
         }
-        self.accountId = accountId
+        guard !needsStartupSelectionRetry else { return }
+        updateSelection { $0.pendingId = accountId }
         interactiveCommitDebouncer.schedule { [weak self] in
             await self?.commitInteractiveActivation(accountId: accountId)
         }
     }
 
+    @MainActor
     private func commitInteractiveActivation(accountId: String) async {
         guard self.accountId == accountId, let account = accountsById[accountId] else { return }
-        sdkActivationRelay.requestActivation(accountId: accountId)
         do {
-            try await db.write { db in
-                try db.execute(sql: "UPDATE common SET current_account_id = ?", arguments: [accountId])
-            }
+            try await commitActivation(account: account, isNew: false)
         } catch {
-            log.error("failed to persist current_account_id: \(error, .public)")
-        }
-        Task.detached {
-            WalletCoreData.notifyAccountChanged(to: account, isNew: false)
+            log.error("failed to save the selected wallet")
         }
     }
 
@@ -458,17 +493,25 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
     }
 
     public func importLedgerAccount(network: ApiNetwork, accountInfo: ApiLedgerAccountInfo) async throws -> String {
-        let title = _defaultLedgerTitle(network: network)
         let result = try await Api.importLedgerAccount(network: network, accountInfo: accountInfo)
-        let account = MAccount(
-            id: result.accountId,
-            title: title,
-            type: .hardware,
-            byChain: result.byChain,
-        )
-        try await _storeAccount(account: account)
+        let account = try await storeLedgerAccount(result, network: network)
         await subscribeNotificationsIfAvailable(account: account)
         return result.accountId
+    }
+
+    func storeLedgerAccount(_ result: ApiAddWalletResult, network: ApiNetwork) async throws -> MAccount {
+        // The next wallet in a batch can arrive before `accountsById` observes this write
+        try await db.write { db in
+            let accounts = try MAccount.fetchAll(db)
+            let account = MAccount(
+                id: result.accountId,
+                title: Self._defaultLedgerTitle(network: network, accounts: accounts),
+                type: .hardware,
+                byChain: result.byChain
+            )
+            try account.upsert(db)
+            return account
+        }
     }
 
     /// Adds the wallet of the chain, which the user has picked from the device's wallets, to a Ledger account that lacks
@@ -667,6 +710,52 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
         return SubWalletActivationResult(account: account, isNew: addedNewAccount)
     }
 
+    #if HOME_FRAME_PROBE
+    @MainActor public func loadViewFixture() async {
+        struct ViewWallet: Decodable {
+            let name: String
+            let addressByChain: [String: String]
+            let accentColorIndex: Int?
+
+            func matches(_ account: MAccount) -> Bool {
+                guard account.type == .view, account.network == .mainnet, account.title == name,
+                      !addressByChain.isEmpty, account.byChain.count == addressByChain.count else { return false }
+                return addressByChain.allSatisfy { key, address in
+                    guard let chain = ApiChain(rawValue: key), let stored = account.byChain[key] else { return false }
+                    return chain.makeAddressMatcher(address)(stored.address)
+                }
+            }
+        }
+        let url = URL.documentsDirectory.appendingPathComponent("views.json")
+        let standard = Bundle.main.bundleIdentifier == "org.mytonwallet.qa.uiperformance"
+        guard standard || (Bundle.main.bundleIdentifier == "org.mytonwallet.qa.switchbench" && accountsById.isEmpty),
+              let data = try? Data(contentsOf: url),
+              let wallets = try? JSONDecoder().decode([ViewWallet].self, from: data), wallets.count == 4 else { return }
+        do {
+            if accountsById.isEmpty {
+                var ids: [String] = []
+                for wallet in wallets {
+                    let account = try await importViewWallet(network: .mainnet, addressByChain: wallet.addressByChain)
+                    ids.append(account.id)
+                    try await updateAccountTitle(accountId: account.id, newTitle: wallet.name)
+                }
+                reorderAccounts(newOrderHint: .init(ids))
+            }
+            // A repeat run may resume an interrupted swipe. Never mix fixtures or reset another wallet.
+            let accounts = orderedAccounts
+            guard accounts.count == wallets.count, accountsById.count == wallets.count,
+                  zip(accounts, wallets).allSatisfy({ $1.matches($0) }) else { return }
+            for (account, wallet) in zip(accounts, wallets) {
+                AccountSettingsStore.liveValue.for(accountId: account.id).setAccentColorIndex(index: wallet.accentColorIndex, for: nil)
+            }
+            _ = try await activateAccount(accountId: accounts[0].id)
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            print("Fixture setup failed")
+        }
+    }
+    #endif
+
     public func importViewWallet(network: ApiNetwork, addressByChain: [String: String]) async throws -> MAccount {
         if addressByChain.isEmpty { throw DisplayError(text: lang("No matching chains")) }
 
@@ -771,13 +860,17 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
         )
     }
 
-    /// The app's name for the first account of the network, then the number of the network's Ledger accounts
-    private func _defaultLedgerTitle(network: ApiNetwork) -> String {
-        let accounts = accountsById.values.filter { $0.network == network && !$0.isTemporaryView }
+    private static func _defaultLedgerTitle(network: ApiNetwork, accounts: [MAccount]) -> String {
+        let accounts = accounts.filter { $0.network == network && !$0.isTemporaryView }
         let prefix = network == .mainnet ? "" : "Testnet "
         guard !accounts.isEmpty else { return prefix + APP_NAME }
-        let ledgerCount = accounts.filter { $0.type == .hardware }.count
-        return "\(prefix)Ledger \(ledgerCount + 1)"
+
+        let titles = Set(accounts.compactMap(\.title))
+        var number = accounts.filter { $0.type == .hardware }.count + 1
+        while titles.contains("\(prefix)Ledger \(number)") {
+            number += 1
+        }
+        return "\(prefix)Ledger \(number)"
     }
 
     private func _defaultTitle(accountsById: [String: MAccount]) -> String {
@@ -847,7 +940,7 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
         try await _storeAccount(account: account)
         _appendOrderedAccountIdIfNeeded(account.id)
         if shouldActivate {
-            try await _activateStoredAccountLocally(account: account, isNew: true)
+            try await commitActivation(account: account, isNew: true, isAlreadyActiveInSdk: true)
         }
         await subscribeNotificationsIfAvailable(account: account)
         return account
@@ -872,16 +965,6 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
             orderedAccountIds.append(accountId)
         }
         return orderedAccountIds
-    }
-
-    private func _activateStoredAccountLocally(account: MAccount, isNew: Bool) async throws {
-        self.accountId = account.id
-        try await db.write { db in
-            try db.execute(sql: "UPDATE common SET current_account_id = ?", arguments: [account.id])
-        }
-        Task.detached {
-            WalletCoreData.notifyAccountChanged(to: account, isNew: isNew)
-        }
     }
 
     private func _storeAccount(account: MAccount) async throws {
@@ -1109,28 +1192,28 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
         sdkActivationRelay.cancel()
         let resetNewsNotifications = AgentNewsNotificationSettings.shared.reset()
         try await Api.resetAccounts(notifications: notificationsRemovalContext)
-        // The timeout below stops waiting, not this task: its bridge call retains the old SDK page until HTTP settles.
-        let clearNotifications = Task {
+        await AuthSupportImpl.clearAllAuth()
+        accountId = nil
+        accountsById = [:]
+        notificationRevision += 1
+        var info = notificationSettings
+        info.removeAllAccounts()
+        AppStorageHelper.pushNotifications = info
+        // The previous request may still carry consent. Send the reset after it, including with no selected wallets.
+        let clearNotifications = enqueueNotificationsUpdate { [self] in
             do {
                 try await Api.waitForResetNotifications()
             } catch {
                 log.error("Failed to complete reset notifications: \(error, .public)")
             }
-        }
-        await AuthSupportImpl.clearAllAuth()
-        accountId = nil
-        accountsById = [:]
-        notificationRevision += 1
-        if var info = AppStorageHelper.pushNotifications {
-            info.removeAllAccounts()
-            AppStorageHelper.pushNotifications = info
+            await replaceNotificationSubscriptions()
         }
         orderedAccountIds = []
         walletVersionsData = nil
         clearUpdatingStatuses()
         try await db.write { db in
+            // Deleting the selected account sets `common.current_account_id` to NULL through its foreign key
             _ = try MAccount.deleteAll(db)
-            try db.execute(sql: "UPDATE common SET current_account_id = NULL")
             try MOrderedAccountIds(orderedAccountIds: []).upsert(db)
         }
 
@@ -1303,6 +1386,10 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
                 account.byChain[chain]?.isMultisig = isMultisig
                 didChange = true
             }
+        }
+        if let canOthersSpend = update.canOthersSpend, account.byChain[chain]?.canOthersSpend != canOthersSpend {
+            account.byChain[chain]?.canOthersSpend = canOthersSpend
+            didChange = true
         }
         if let derivation = update.derivation {
             if account.byChain[chain]?.derivation != derivation {
@@ -1496,6 +1583,7 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
     @MainActor public func setMarketingNotificationsEnabled(_ enabled: Bool) {
         var info = notificationSettings
         info.isMarketingEnabled = enabled
+        if !enabled, info.userToken != nil { info.isClearingPending = true }
         saveAndSyncNotifications(info)
     }
 
@@ -1515,12 +1603,12 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
     }
 
     @MainActor private func removeNotificationAccount(_ accountId: String) {
-        guard var info = AppStorageHelper.pushNotifications else { return }
-        let wasEnabled = info.enabledAccounts.contains(accountId)
-        info.removeAccount(accountId)
-        if wasEnabled {
-            // The SDK unsubscribes the removed addresses. Restore any shared with a remaining wallet.
-            info.isClearingPending = true
+        let current = notificationSettings
+        var info = current
+        info.removeAccount(accountId, accountsById: accountsById)
+
+        guard info != current else { return }
+        if info.isClearingPending == true {
             saveAndSyncNotifications(info)
         } else {
             AppStorageHelper.pushNotifications = info
@@ -1543,7 +1631,7 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
     public func retryPendingNotifications() {
         guard let info = AppStorageHelper.pushNotifications else { return }
         if info.isSupportSyncPending == true { sendSupportPushToken() }
-        if info.isSyncPending == true || info.isClearingPending == true {
+        if info.userToken != nil || info.hasPendingWalletSync {
             enqueueNotificationsUpdate { [self] in
                 await replaceNotificationSubscriptions()
             }
@@ -1552,13 +1640,25 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
 
     @MainActor private func replaceNotificationSubscriptions(previousToken: String? = nil) async {
         let isPermitted = await isPushNotificationPermissionGranted()
-        guard let info = AppStorageHelper.pushNotifications,
-              info.isSyncPending == true || info.isClearingPending == true,
-              isPermitted || info.isClearingPending == true else { return }
+        guard var info = AppStorageHelper.pushNotifications, info.needsSync(isPermitted: isPermitted) else { return }
         guard let userToken = info.userToken else {
             await registerForPushNotificationsIfPermitted()
             return
         }
+
+        // A permission change may reach the server even when its reply is lost.
+        if !info.hasPendingWalletSync {
+            info.isSyncPending = true
+            AppStorageHelper.pushNotifications = info
+        }
+
+        if info.isClearingPending == true, clearingReachability == nil {
+            let monitor = Reachability()
+            clearingReachability = monitor
+            monitor.whenReachable = { [weak self] _ in self?.retryPendingNotifications() }
+            monitor.startNotifier()
+        }
+
         let accounts = isPermitted ? info.enabledAccounts.compactMap { accountsById[$0] } : []
         let revision = notificationRevision
         let ids = accounts.map(\.id)
@@ -1568,7 +1668,8 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
             replaceAll: true
         )
         props.preferencesByAccountId = info.preferences(for: ids)
-        props.isMarketingEnabled = info.isMarketingEnabled ?? false
+        props.isMarketingEnabled = info.isMarketingEnabled ?? true
+        props.permissionStatus = isPermitted ? "granted" : "denied"
 
         do {
             if let previousToken, previousToken != userToken {
@@ -1579,13 +1680,9 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
                 ))
             }
             let result = try await Api.subscribeNotifications(props: props)
-            guard revision == notificationRevision, result.ok, result.arePreferencesApplied == true,
-                  var latest = AppStorageHelper.pushNotifications else { return }
-            if isPermitted {
-                latest.enabledAccounts = ids.filter(result.accountIds.contains)
-            }
-            latest.isClearingPending = nil
-            if isPermitted || latest.enabledAccounts.isEmpty { latest.isSyncPending = nil }
+            guard revision == notificationRevision, var latest = AppStorageHelper.pushNotifications,
+                  latest.applyReceipt(result, accountIds: ids, isPermitted: isPermitted) else { return }
+            clearingReachability = nil
             AppStorageHelper.pushNotifications = latest
             WalletCoreData.notify(event: .notificationAccountsChanged)
         } catch {
@@ -1639,11 +1736,9 @@ public final class _AccountStore: @unchecked Sendable, WalletCoreData.EventsObse
         _updatingBalanceAccountIds.withLock { $0 = [] }
     }
 
-    public func clean() {
+    @MainActor public func clean() {
         interactiveCommitDebouncer.cancel()
         sdkActivationRelay.cancel()
-        currentAccountIdObservation?.cancel()
-        currentAccountIdObservation = nil
         accountsObservation?.cancel()
         accountsObservation = nil
         _db = nil

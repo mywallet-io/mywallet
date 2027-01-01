@@ -132,6 +132,27 @@ class SwapContractTest {
     }
 
     @Test
+    fun aQuoteAboveTheMarketKeepsItsSideNextToTheSizeOfTheGap() {
+        val quote = requireNotNull(
+            moshi.adapter(MApiSwapEstimateResponse::class.java).fromJson(
+                """
+                {
+                  "route": "dex", "chain": "ton", "dexRouterLabel": "dedust-router-v2",
+                  "from": "ton:native", "to": "ton:EQfake",
+                  "fromAmount": "0.222250015", "toAmount": "84383.004469", "toMinAmount": "80163.854245",
+                  "slippage": 5, "impact": 35621738.45, "isRateAboveMarket": true,
+                  "dieselStatus": "not-available", "networkFee": "0.205", "realNetworkFee": "0.03",
+                  "swapFee": "0", "swapFeePercent": 0, "ourFee": "0.001944687", "ourFeePercent": 0.875,
+                  "other": []
+                }
+                """.trimIndent()
+            )
+        )
+        assertEquals(35621738.45, quote.impact, 0.0)
+        assertEquals(true, quote.isRateAboveMarket)
+    }
+
+    @Test
     fun evmBuildPreservesBatchCallsAndTransactionWithoutTonTransfers() {
         val build = requireNotNull(
             moshi.adapter(MApiSwapBuildResponse::class.java).fromJson(
@@ -361,6 +382,8 @@ class SwapContractTest {
         fun buildPayload(estimate: MApiSwapEstimateResponse): Map<*, *> {
             val request = MApiSwapBuildRequest.fromEstimate(
                 dex = estimate,
+                from = "base:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                to = "arbitrum:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
                 fromAddress = "0xsender",
                 historyAddress = "ton-history",
                 toAddress = "0xrecipient",
@@ -379,7 +402,7 @@ class SwapContractTest {
         assertEquals("100.5", payload["fromAmount"])
         assertEquals("100.293751", payload["toMinAmount"])
         assertEquals("0.0804", payload["ourFee"])
-        assertEquals("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", payload["from"])
+        assertEquals("base:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", payload["from"])
         assertEquals("layerzero", payload["dexRouterLabel"])
         assertEquals("exact_in", payload["swapMode"])
         val estimatePayload = requireNotNull(
@@ -396,6 +419,41 @@ class SwapContractTest {
         )
         assertNull(withoutRealFee.realNetworkFee)
         assertEquals("0.00130000", buildPayload(withoutRealFee)["networkFee"])
+    }
+
+    @Test
+    fun aBuildNamesTheChosenTokensRatherThanTheQuotedOnes() {
+        val estimate = requireNotNull(
+            moshi.adapter(MApiSwapEstimateResponse::class.java).fromJson(
+                """
+                    {
+                      "route": "dex", "chain": "ethereum", "dexRouterLabel": "uniswap",
+                      "from": "ethereum:0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599",
+                      "to": "ethereum:0xdAC17F958D2ee523a2206206994597C13D831ec7",
+                      "fromAmount": "10", "toAmount": "0.004", "toMinAmount": "0.0039",
+                      "slippage": 1, "impact": 0, "dieselStatus": "not-available", "networkFee": "0.0001",
+                      "swapFee": "0", "swapFeePercent": 0
+                    }
+                """.trimIndent()
+            )
+        )
+
+        val request = MApiSwapBuildRequest.fromEstimate(
+            dex = estimate,
+            from = "ethereum:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+            to = "ethereum:native",
+            fromAddress = "0xsender",
+            historyAddress = "ton-history",
+            toAddress = "0xsender",
+            slippage = 1f,
+            shouldTryDiesel = false,
+            swapVersion = 3,
+            swapMode = MApiSwapMode.EXACT_IN
+        )
+
+        assertEquals("ethereum:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", request.from)
+        assertEquals("ethereum:native", request.to)
+        assertEquals(BigDecimal("10"), request.fromAmount)
     }
 
     @Test
@@ -432,6 +490,7 @@ class SwapContractTest {
 
         assertEquals(BigDecimal("40.2"), quote.value.toMinAmount)
         assertEquals(0.42, quote.value.impact, 0.0)
+        assertNull(quote.value.isRateAboveMarket)
         assertEquals("0.03", quote.value.hops.first().estimate.realNetworkFee)
         // Two hops read the secret three times each, as two swaps would
         assertEquals(6, quote.secretReads)
@@ -473,6 +532,24 @@ class SwapContractTest {
     }
 
     @Test
+    fun anExchangeDepositChargesItsFullFeeWithoutTheReserveThatStaysInTheWallet() {
+        // Monad keeps 10 MON on a delegated account, and the transfer itself costs up to 0.0123 MON
+        val fullFee = """"fullFee": {"precision": "exact", "terms": {"native": "bigint:10000000000000000000"},
+            "nativeSum": "bigint:10000000000000000000"}"""
+        val explainedFee =
+            """"explainedFee": {"isGasless": false, "canTransferFullBalance": false, $fullFee}"""
+        val adapter = moshi.adapter(MApiCheckTransactionDraftResult::class.java)
+        val reserving = requireNotNull(
+            adapter.fromJson("""{$explainedFee, "nativeReserve": "bigint:9987700000000000000"}""")
+        )
+        val plain = requireNotNull(adapter.fromJson("{$explainedFee}"))
+
+        assertEquals(BigInteger("10000000000000000000"), reserving.fullNativeFee)
+        assertEquals(BigInteger("12300000000000000"), reserving.chargedNativeFee)
+        assertEquals(BigInteger("10000000000000000000"), plain.chargedNativeFee)
+    }
+
+    @Test
     fun aSwapRouteEstimateAsksForTheAmountSoldWithTheNativeBalancesThatPayLaterHops() {
         val method = ApiMethod.Swap.SwapRouteEstimate(
             "account",
@@ -501,6 +578,20 @@ class SwapContractTest {
             ),
             moshi.adapter<List<Any?>>(argsType).fromJson(method.arguments)
         )
+    }
+
+    @Test
+    fun aSwapEstimateStartOmitsAMissingTokenAndKeepsAnUnknownAvailabilityApartFromARefusal() {
+        val method = ApiMethod.Swap.StartSwapEstimate(
+            MApiSwapEstimateStartRequest(from = "ton:native", to = null),
+            moshi
+        )
+        val answers = moshi.adapter(MApiSwapEstimateStartResponse::class.java)
+
+        assertEquals("startSwapEstimate", method.name)
+        assertEquals("[{\"from\":\"ton:native\"}]", method.arguments)
+        assertNull(requireNotNull(answers.fromJson("{}")).isAvailable)
+        assertEquals(false, requireNotNull(answers.fromJson("{\"isAvailable\":false}")).isAvailable)
     }
 
     @Test

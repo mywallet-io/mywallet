@@ -700,7 +700,18 @@ data class MApiPerpsActivityHistory(
 }
 
 @JsonClass(generateAdapter = true)
-data class MApiPerpsAssetDetail(val history: MApiPerpsActivityHistory)
+data class MApiPerpsAssetDetail(
+    val history: MApiPerpsActivityHistory,
+    val asset: MApiPerpsAssetDescription? = null
+)
+
+/** What a market's details tell of its asset that the catalogue leaves out */
+@JsonClass(generateAdapter = true)
+data class MApiPerpsAssetDescription(
+    val description: String? = null,
+    /** The English text that [description] translates */
+    val originalDescription: String? = null
+)
 
 @JsonClass(generateAdapter = true)
 data class MApiPerpsOpenBudget(val amount: String, val isFromBalance: Boolean)
@@ -761,10 +772,23 @@ data class MApiPerpsDepositAsset(
     val contract: String? = null,
     val image: String = "",
     val priceUsd: Double = 0.0,
-    val openPriceUsd: Double? = null
+    val openPriceUsd: Double? = null,
+    /** What can take the token: `nearIntents`, `relay`, or `route` alone. Null from an SDK that names none. */
+    val sources: List<String>? = null
 ) {
-    fun toSwapDepositDraft() =
-        MApiPerpsSwapDepositDraft(tokenId, symbol, decimals, blockchain, contract)
+    /** No swap deposit takes the token, so it first swaps to the native coin of its chain */
+    val isRoute: Boolean
+        get() = !sources.isNullOrEmpty() && sources.none(::isPerpsSwapFunding)
+
+    /** A route is quoted for what the dollars buy of the token, so its draft carries the price */
+    fun toSwapDepositDraft() = MApiPerpsSwapDepositDraft(
+        tokenId,
+        symbol,
+        decimals,
+        blockchain,
+        contract,
+        priceUsd.takeIf { isRoute }
+    )
 }
 
 /** Origin amount of a swap deposit's quote. `amountOut` is the USDC credited. */
@@ -844,7 +868,11 @@ data class MApiPerpsQuote(
     val swapDeposit: MApiPerpsSwapDepositQuote? = null,
     val openPayment: OpenPayment? = null,
     val expiresAt: Long,
-    val createdAt: Long
+    val createdAt: Long,
+    /** The swap that precedes the deposit, for a token no swap deposit takes. See [PerpsQuoteRouteAdapterFactory]. */
+    @Transient val route: MApiPerpsQuoteRoute? = null,
+    /** Paid through a route this build can't read, so the order can't be confirmed */
+    @Transient val hasUnreadableRoute: Boolean = false
 ) {
     @JsonClass(generateAdapter = true)
     data class OpenPayment(
@@ -889,7 +917,8 @@ data class MApiPerpsQuote(
         }
 
     val displayPaymentAmount: String
-        get() = openPayment?.balanceBudget ?: openPayment?.transferAmount ?: chargedAmount
+        get() = route?.amountIn ?: openPayment?.balanceBudget ?: openPayment?.transferAmount
+            ?: chargedAmount
 }
 
 @JsonClass(generateAdapter = true)
@@ -983,7 +1012,9 @@ data class MApiPerpsOperation(
     /** When a balance withdrawal arrived or failed, for hiding its banner a day later. Kept by the client. */
     val finishedAt: Long? = null,
     /** Whether the user has seen that the order [isUnconfirmed]. Kept by the client. */
-    val isStatusDismissed: Boolean = false
+    val isStatusDismissed: Boolean = false,
+    /** The routed order this one belongs to, which shows in its place */
+    val routeOperationId: String? = null
 ) {
     /** Still saved for recovery and reconciled. */
     val isUnresolved: Boolean

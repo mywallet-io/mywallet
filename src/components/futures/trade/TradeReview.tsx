@@ -18,10 +18,10 @@ import { vibrate } from '../../../util/haptics';
 import { animateFadeIn, animateHeightReveal, animateShift } from '../../../util/layoutChangeAnimation';
 import { toNativeDigits } from '../../../util/nativeDigits';
 import { isolateLtr } from '../../../util/stringFormat';
+import { isPerpsMarginChange, isPerpsSwapFunding, PERPS_SLIPPAGE_OPTIONS } from '../../../api/common/perps';
 import {
-  isPerpsMarginChange, isPerpsSwapFunding, PERPS_REVIEW_PRICE_TOLERANCE, PERPS_SLIPPAGE_OPTIONS,
-} from '../../../api/common/perps';
-import { getPerpsOpenBudgetBreakdown, getPerpsPaymentAmount } from '../../../api/common/perpsPresentation';
+  getPerpsOpenBudgetBreakdown, getPerpsPaymentAmount, normalizePerpsSlippage,
+} from '../../../api/common/perpsPresentation';
 import {
   formatPerpsAssetValue,
   formatPerpsMoneyRounded,
@@ -225,12 +225,13 @@ function TradeReview({
         </>
       );
     }
-    const price = isLiveOpen ? reviewed.referencePrice ?? reviewed.markPrice : reviewed.markPrice;
     const isReceiving = reviewed.kind === 'reduce';
     const hasPrevious = reviewed.kind !== 'open';
     const sizeHint = lang(hasPrevious ? '$perps_position_size_change_hint' : '$perps_position_size_details_hint');
     const { route, swapDeposit } = reviewed;
     const isRoutedIncrease = reviewed.kind === 'increase' && Boolean(route);
+    // The slippage of an order paid through a route counts from the price it is confirmed with
+    const price = isLiveOpen || route ? reviewed.referencePrice ?? reviewed.markPrice : reviewed.markPrice;
     const leastNotional = route?.minimum && isPerpsNumber(route.minimum.notional) && isPerpsNumber(reviewed.notional)
       ? route.minimum.notional : undefined;
     // An open paid through a route opens for what its swap delivers: between the least the swap may deliver and the
@@ -239,7 +240,7 @@ function TradeReview({
     // An increase paid through a route shows the least size the position gets, which the order is held to
     const leastIncreasedSize = leastNotional && isRoutedIncrease
       ? `≥ ${formatPerpsMoneyRounded(leastNotional, currency)}` : undefined;
-    const routeFee = isRoutedIncrease ? getPerpsOpenBudgetBreakdown(reviewed).nativeFee : undefined;
+    const increaseFee = reviewed.kind === 'increase' ? getPerpsOpenBudgetBreakdown(reviewed).nativeFee : undefined;
     const routeSizeHint = route && swapDeposit
       ? `\n\n${lang('$futures_route_size_hint', { to: swapDeposit.symbol }) as string}` : '';
 
@@ -282,11 +283,11 @@ function TradeReview({
               : formatPayment(reviewed, lang('PerpsBalance'), isPreview)}
           />
           {route && swapDeposit && renderRouteSwap(route, swapDeposit.symbol)}
-          {/* The swap and the deposit of an increase paid through a route pay their network fees in the native coin */}
-          {routeFee && (
+          {/* An increase paid through a route adds the network fee of its swap to that of its deposit */}
+          {increaseFee && (
             <DetailRow
               label={lang('Network Fee')}
-              value={formatPerpsTokenEstimate(routeFee.symbol, routeFee.amount)}
+              value={formatPerpsTokenEstimate(increaseFee.symbol, increaseFee.amount)}
             />
           )}
           {isLiveOpen && renderOpenBudget(reviewed)}
@@ -297,7 +298,7 @@ function TradeReview({
               from: route.symbol,
               to: swapDeposit.symbol,
               asset: symbol,
-              percent: `${Number(PERPS_REVIEW_PRICE_TOLERANCE) * 100}%`,
+              percent: formatPerpsSlippage(normalizePerpsSlippage(reviewed.slippage)),
             })}
           </p>
         )}
@@ -338,7 +339,7 @@ function TradeReview({
         <DetailRow
           label={lang('Fees')}
           hint={lang(isPerpsSwapFunding(reviewed.funding) ? 'PerpsOpenSwapFeesHint' : '$perps_fees_hint')}
-          value={feesUsdc === undefined ? MISSING_VALUE : `${formatPerpsUsdc(feesUsdc)}${nativeFeeText}`}
+          value={feesUsdc === undefined ? MISSING_VALUE : `${formatPerpsUsdcRounded(feesUsdc)}${nativeFeeText}`}
         />
         <DetailRow
           label={lang('PerpsFreeRemainder')}

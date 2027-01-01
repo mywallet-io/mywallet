@@ -427,9 +427,11 @@ Minimum Received: Mindestbetrag erhalten
 Slippage: Schlupf
 $swap_from_to: Tauschen %from% %icon% %to%
 The exchange rate is below market value!: Der Wechselkurs liegt %value% unter dem Marktwert!
+The exchange rate is above market value!: Der Wechselkurs liegt %value% über dem Marktwert!
 Invalid Pair: Tausch nicht verfügbar
 Unsupported Pair: Nicht unterstütztes Paar
 We do not recommend to perform an exchange, try to specify a lower amount.: Wir empfehlen keine Durchführung des Austauschs. Versuchen Sie, einen niedrigeren Betrag anzugeben.
+The price of one of the tokens may be wrong. Make sure that both tokens are genuine.: Der Preis eines der Token ist möglicherweise falsch. Stellen Sie sicher, dass beide Token echt sind.
 $swap_minimum_received_tooltip1: Dies ist die geringste Menge an neuen Token, die Sie bei diesem Tausch erhalten, unter Berücksichtigung der aktuellen Marktkonditionen, der Schlupftoleranz und möglicher Preisauswirkungen
 $swap_minimum_received_tooltip2: Es handelt sich um ein erwartetes Minimum, aber wenn sich die Bedingungen während der Verarbeitung Ihres Tausches stark ändern, könnte der endgültige Betrag geringer ausfallen.
 $swap_price_impact_tooltip1: Dies zeigt, wie sehr Ihr Handel den Preis des Tokens ändern könnte.
@@ -2642,9 +2644,8 @@ $agent_news_all_caught_up: "🎉 Du hast alles Neue gelesen"
 $news_explore: "Krypto-News und Zusammenfassungen"
 "PerpsAddingAmount": "%amount% werden hinzugefügt"
 "PerpsAddingToBalance": "Zum Futures-Guthaben, meist innerhalb weniger Minuten."
-"PerpsRiskDisclosure": "Risk Disclosure"
-"PerpsRiskDisclosureDescription": "Trading futures with leverage involves risk. Your position may be liquidated, and you could lose the entire amount you put in."
-"PerpsRiskDisclosureUnderstand": "I understand the risks."
+"PerpsRiskDisclosure": "Risikohinweis"
+"PerpsRiskDisclosureDescription": "Hebel verstärkt sowohl Gewinne als auch Verluste. Ihre Position kann liquidiert werden."
 "PerpsRiskDisclosureUSPerson": "I confirm that I am not a U.S. Person (as defined in Regulation S under the U.S. Securities Act of 1933), nor am I located in the United States, or acting on behalf of or for the account or benefit of a U.S. Person."
 "$perps_status_close_only": "Futures sind in Ihrer Region eingeschränkt"
 "$perps_status_restricted": "Futures sind in Ihrer Region nicht verfügbar"
@@ -2706,9 +2707,6 @@ $news_explore: "Krypto-News und Zusammenfassungen"
 "New to Futures?": "Neu bei Futures?"
 "See how it works in under 1 minute.": "Erfahre in weniger als 1 Minute, wie es funktioniert."
 "How Futures Work": "So funktionieren Futures"
-"$perps_consent_feature_leverage": "Hebel verstärkt sowohl Gewinne als auch Verluste."
-"$perps_consent_feature_liquidation": "Ihre Position kann liquidiert werden."
-"$perps_consent_feature_availability": "Der Futures-Handel ist nicht in allen Regionen verfügbar."
 "Opening %leverage% %side% %asset%": "%leverage% %side% %asset% wird eröffnet"
 "%leverage% %side% %asset% Opened": "%leverage% %side% %asset% eröffnet"
 "Position Didn't Open": "Position nicht eröffnet"
@@ -2726,7 +2724,7 @@ Play: Abspielen
 Pause: Pause
 "$agent_support_attach": "Foto oder Video anhängen"
 "$agent_support_logs_requested": "Der Support hat die Protokolle der App angefordert"
-"$agent_support_logs_explanation": "Protokolle enthalten App- und Geräteinformationen, Konto-IDs und App-Aktivitäten. Deine Wiederherstellungsphrase und Schlüssel enthalten sie nie."
+"$agent_support_logs_explanation": "Die Protokolle können die vollständigen Adressen aller deiner Wallets, verknüpfte Domains, deine Telegram-MFA-Adresse sowie deine Telegram-ID, deinen Namen und deinen Benutzernamen bei Telegram enthalten. Sie enthalten auch App- und Gerätedaten, Konto-IDs und App-Aktivitäten. Deine Wiederherstellungsphrase und deine privaten Schlüssel sind nie enthalten."
 "$agent_support_logs_share": "Protokolle senden"
 "$agent_support_logs_shared": "Protokolle gesendet"
 "$agent_support_logs_file": "Protokolldatei"
@@ -2945,6 +2943,7 @@ Open Saved Wallets: Gespeicherte Wallets öffnen
 $agent_snow_start: "Lass es schneien"
 $agent_snow_stop: "Stopp den Schnee"
 $swap_safety_check_failed: "Der Tausch wurde aus Sicherheitsgründen blockiert. Es wurde nichts gesendet."
+$domain_other_chain_address_warning: "%domain% hat keine Adresse auf %chain%, daher wird die Adresse auf %address_chain% verwendet. Stelle sicher, dass der Empfänger in diesem Netzwerk darauf zugreifen kann."
 $year_recap_banner_title: "Ihr Jahresrückblick %year%"
 $year_recap_banner_text: "Swaps, Überweisungen, Staking und mehr."
 $year_recap_banner_button: "Ansehen"
@@ -3000,3 +2999,14 @@ $import_discovery_incomplete: "Diese Netzwerke haben beim Import nicht geantwort
 push_year_recap_title: "Ihr Jahresrückblick %year%"
 push_year_recap_body: "Swaps, Überweisungen, Staking und mehr."
 "PerpsOrderNotSigned": "Die Order wurde nicht signiert, weil ihre Daten die Prüfung nicht bestanden haben. Es wurde nichts gesendet."
+
+Wallet Recovery: "Wallets wiederherstellen"
+$wallet_selection_unavailable: "Die App konnte nicht ermitteln, welche Wallet ausgewählt war. Versuchen Sie es erneut oder öffnen Sie „Wallets wiederherstellen“."
+"Another Key Can Spend Your Funds": "Ein anderer Schlüssel kann Ihr Geld ausgeben"
+"$other_key_warning_text": "Jemand mit einem anderen Schlüssel kann Ihr Geld auf %chain% **ohne Ihre Bestätigung** senden. Wenn Sie das nicht eingerichtet haben, übertragen Sie es auf eine Wallet mit neuen Geheimwörtern."
+"$perps_risk_disclosure_consent": "Indem Sie fortfahren, akzeptieren Sie diese Risiken, stimmen unseren %terms% zu und bestätigen, dass Sie keine US-Person sind und sich nicht in den USA oder einer anderen eingeschränkten Region befinden."
+"$perps_risk_disclosure_terms": "Nutzungsbedingungen"
+Agree and Continue: Zustimmen und fortfahren
+Step %number%: Schritt %number%
+Starts after step %number%: Beginnt nach Schritt %number%
+$swap_route_step_note: "Die genauen Beträge, die Gebühr und die Links zu den Transaktionen erscheinen, sobald der Schritt beginnt."

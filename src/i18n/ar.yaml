@@ -417,9 +417,11 @@ Minimum Received: الحد الأدنى المستلم
 Slippage: الانزلاق
 $swap_from_to: قم بتبديل %from% %icon% %to%
 The exchange rate is below market value!: سعر الصرف %value% أقل من القيمة السوقية!
+The exchange rate is above market value!: سعر الصرف %value% أعلى من القيمة السوقية!
 Invalid Pair: التبديل غير متاح
 Unsupported Pair: زوج غير مدعوم
 We do not recommend to perform an exchange, try to specify a lower amount.: لا ننصح بإجراء عملية تبادل، حاول تحديد مبلغ أقل.
+The price of one of the tokens may be wrong. Make sure that both tokens are genuine.: قد يكون سعر أحد التوكنين غير صحيح. تأكد من أن كلا التوكنين أصليان.
 $swap_minimum_received_tooltip1: هذا هو أقل قدر من الرموز الجديدة التي ستحصل عليها من هذه المبادلة، مع الأخذ في الاعتبار ظروف السوق الحالية، وتحمل الانزلاق، والتأثير المحتمل على السعر.
 $swap_minimum_received_tooltip2: إنه الحد الأدنى المتوقع، ولكن إذا تغيرت الظروف كثيرًا أثناء معالجة المبادلة الخاصة بك، فقد يكون المبلغ النهائي أقل.
 $swap_price_impact_tooltip1: يوضح هذا مقدار تأثير تجارتك على سعر التوكن.
@@ -2641,9 +2643,8 @@ $agent_news_all_caught_up: "🎉 لقد قرأت كل الجديد"
 $news_explore: "أخبار العملات المشفرة والملخصات"
 "PerpsAddingAmount": "جارٍ إضافة %amount%"
 "PerpsAddingToBalance": "إلى رصيد العقود الآجلة، عادةً خلال بضع دقائق."
-"PerpsRiskDisclosure": "Risk Disclosure"
-"PerpsRiskDisclosureDescription": "Trading futures with leverage involves risk. Your position may be liquidated, and you could lose the entire amount you put in."
-"PerpsRiskDisclosureUnderstand": "I understand the risks."
+"PerpsRiskDisclosure": "الإفصاح عن المخاطر"
+"PerpsRiskDisclosureDescription": "تضاعف الرافعة المالية الأرباح والخسائر على حد سواء. قد تتم تصفية مركزك."
 "PerpsRiskDisclosureUSPerson": "I confirm that I am not a U.S. Person (as defined in Regulation S under the U.S. Securities Act of 1933), nor am I located in the United States, or acting on behalf of or for the account or benefit of a U.S. Person."
 "$perps_status_close_only": "العقود الآجلة محدودة في منطقتك"
 "$perps_status_restricted": "العقود الآجلة غير متاحة في منطقتك"
@@ -2705,9 +2706,6 @@ $news_explore: "أخبار العملات المشفرة والملخصات"
 "New to Futures?": "جديد على العقود الآجلة؟"
 "See how it works in under 1 minute.": "تعرّف على طريقة عملها في أقل من دقيقة."
 "How Futures Work": "كيف تعمل العقود الآجلة"
-"$perps_consent_feature_leverage": "تضاعف الرافعة المالية الأرباح والخسائر على حد سواء."
-"$perps_consent_feature_liquidation": "قد تتم تصفية مركزك."
-"$perps_consent_feature_availability": "تداول العقود الآجلة غير متاح في جميع المناطق."
 "Opening %leverage% %side% %asset%": "جارٍ فتح %leverage% %side% %asset%"
 "%leverage% %side% %asset% Opened": "تم فتح %leverage% %side% %asset%"
 "Position Didn't Open": "لم يُفتح المركز"
@@ -2725,7 +2723,7 @@ Play: تشغيل
 Pause: إيقاف مؤقت
 "$agent_support_attach": "إرفاق صورة أو فيديو"
 "$agent_support_logs_requested": "طلب فريق الدعم سجلات التطبيق"
-"$agent_support_logs_explanation": "تحتوي السجلات على معلومات التطبيق والجهاز ومعرّفات الحسابات ونشاط التطبيق. ولا تحتوي أبدًا على عبارة الاسترداد أو المفاتيح."
+"$agent_support_logs_explanation": "قد تتضمن السجلات العناوين الكاملة لجميع محافظك والنطاقات المرتبطة بها وعنوان المصادقة متعددة العوامل (MFA) في تيليجرام، بالإضافة إلى معرّفك واسمك واسم المستخدم في تيليجرام. وتتضمن أيضًا معلومات التطبيق والجهاز ومعرّفات الحسابات ونشاطك في التطبيق. ولا تتضمن أبدًا عبارة الاسترداد أو مفاتيحك الخاصة."
 "$agent_support_logs_share": "مشاركة السجلات"
 "$agent_support_logs_shared": "تمت مشاركة السجلات"
 "$agent_support_logs_file": "ملف السجلات"
@@ -2950,6 +2948,7 @@ Open Saved Wallets: افتح المحافظ المحفوظة
 $agent_snow_start: "لتتساقط الثلوج"
 $agent_snow_stop: "أوقف الثلج"
 $swap_safety_check_failed: "تم حظر المبادلة لأسباب أمنية. لم يتم إرسال أي أموال."
+$domain_other_chain_address_warning: "لا يملك %domain% عنوانًا على %chain%، لذلك يُستخدم عنوانه على %address_chain%. تأكد من أن المستلم يمكنه الوصول إليه على هذه الشبكة."
 $year_recap_banner_title: "حصادك لعام %year%"
 $year_recap_banner_text: "مبادلاتك وتحويلاتك وأرباح التخزين والمزيد."
 $year_recap_banner_button: "شاهد"
@@ -3005,3 +3004,14 @@ $import_discovery_incomplete: "لم تستجب هذه الشبكات أثناء 
 push_year_recap_title: "حصادك لعام %year%"
 push_year_recap_body: "مبادلاتك وتحويلاتك وأرباح التخزين والمزيد."
 "PerpsOrderNotSigned": "لم يتم توقيع الأمر لأن بياناته لم تجتز التحقق. لم يتم إرسال أي شيء."
+
+Wallet Recovery: "استعادة المحافظ"
+$wallet_selection_unavailable: "تعذّر معرفة المحفظة التي كانت مختارة. أعد المحاولة أو افتح «استعادة المحافظ»."
+"Another Key Can Spend Your Funds": "مفتاح آخر يمكنه إنفاق أموالك"
+"$other_key_warning_text": "يمكن لشخص يملك مفتاحًا آخر إرسال أموالك على شبكة %chain% **دون تأكيدك**. إذا لم تقم بإعداد ذلك بنفسك، فانقلها إلى محفظة بعبارات استرداد جديدة."
+"$perps_risk_disclosure_consent": "بالمتابعة، فإنك تقبل هذه المخاطر، وتوافق على %terms% الخاصة بنا، وتؤكد أنك لست شخصًا أمريكيًا ولست موجودًا في الولايات المتحدة أو في منطقة محظورة أخرى."
+"$perps_risk_disclosure_terms": "شروط\u00A0الاستخدام"
+Agree and Continue: الموافقة والمتابعة
+Step %number%: الخطوة %number%
+Starts after step %number%: تبدأ بعد الخطوة %number%
+$swap_route_step_note: "ستظهر المبالغ الدقيقة والرسوم وروابط المعاملات عند بدء الخطوة."

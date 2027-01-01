@@ -38,6 +38,7 @@ import io.mywallet.app_air.walletcore.moshi.MApiEvmSwapCall
 import io.mywallet.app_air.walletcore.moshi.MApiEvmSwapTransactionRequest
 import io.mywallet.app_air.walletcore.moshi.MApiFetchSwapItem
 import io.mywallet.app_air.walletcore.moshi.MApiFetchSwapsResult
+import io.mywallet.app_air.walletcore.moshi.MApiFuturesRouteOrderRequest
 import io.mywallet.app_air.walletcore.moshi.MApiGaslessCexDepositEstimate
 import io.mywallet.app_air.walletcore.moshi.MApiGaslessCexDepositOptions
 import io.mywallet.app_air.walletcore.moshi.MApiGetAddressInfoResult
@@ -61,6 +62,7 @@ import io.mywallet.app_air.walletcore.moshi.MApiPerpsOpenBudget
 import io.mywallet.app_air.walletcore.moshi.MApiPerpsOpenOrder
 import io.mywallet.app_air.walletcore.moshi.MApiPerpsOperation
 import io.mywallet.app_air.walletcore.moshi.MApiPerpsQuote
+import io.mywallet.app_air.walletcore.moshi.MApiPerpsQuoteRoute
 import io.mywallet.app_air.walletcore.moshi.MApiPerpsSide
 import io.mywallet.app_air.walletcore.moshi.MApiPerpsSnapshot
 import io.mywallet.app_air.walletcore.moshi.MApiPerpsWorstTrade
@@ -75,6 +77,8 @@ import io.mywallet.app_air.walletcore.moshi.MApiSwapDefaults
 import io.mywallet.app_air.walletcore.moshi.MApiSwapDefaultsRequest
 import io.mywallet.app_air.walletcore.moshi.MApiSwapEstimateRequest
 import io.mywallet.app_air.walletcore.moshi.MApiSwapEstimateResponse
+import io.mywallet.app_air.walletcore.moshi.MApiSwapEstimateStartRequest
+import io.mywallet.app_air.walletcore.moshi.MApiSwapEstimateStartResponse
 import io.mywallet.app_air.walletcore.moshi.MApiSwapHistoryItem
 import io.mywallet.app_air.walletcore.moshi.MApiSwapRoundTrip
 import io.mywallet.app_air.walletcore.moshi.MApiSwapRouteEstimateRequest
@@ -319,11 +323,12 @@ abstract class ApiMethod<T> {
                 .build()
         }
 
-        class GenerateMnemonic : ApiMethod<Array<String>>() {
+        /** 12 words for a wallet on every chain, or without [isBip39] 24 words for a wallet on TON only */
+        class GenerateMnemonic(isBip39: Boolean = true) : ApiMethod<Array<String>>() {
             override val name: String = "generateMnemonic"
             override val type: Type = Array<String>::class.java
             override val arguments: String = ArgumentsBuilder()
-                .boolean(true)
+                .boolean(isBip39)
                 .build()
         }
 
@@ -778,6 +783,15 @@ abstract class ApiMethod<T> {
             override val type: Type = MApiSwapDefaults::class.java
             override val arguments: String = ArgumentsBuilder()
                 .jsObject(request, MApiSwapDefaultsRequest::class.java)
+                .build()
+        }
+
+        class StartSwapEstimate(request: MApiSwapEstimateStartRequest, moshi: Moshi? = null) :
+            ApiMethod<MApiSwapEstimateStartResponse>() {
+            override val name: String = "startSwapEstimate"
+            override val type: Type = MApiSwapEstimateStartResponse::class.java
+            override val arguments: String = ArgumentsBuilder(moshi)
+                .jsObject(request, MApiSwapEstimateStartRequest::class.java)
                 .build()
         }
 
@@ -1536,11 +1550,12 @@ abstract class ApiMethod<T> {
             accountId: String,
             langCode: String?,
             forceAssets: Boolean = false,
-            isFresh: Boolean = false
+            isFresh: Boolean = false,
+            moshi: Moshi? = null
         ) : ApiMethod<MApiPerpsSnapshot>() {
             override val name: String = "perpsGetSnapshot"
             override val type: Type = MApiPerpsSnapshot::class.java
-            override val arguments: String = ArgumentsBuilder()
+            override val arguments: String = ArgumentsBuilder(moshi)
                 .string(accountId)
                 .string(langCode)
                 .jsonObject(
@@ -1634,7 +1649,7 @@ abstract class ApiMethod<T> {
 
         /**
          * The account's trades of one market, from their [cursor] on, the newest without one, with the margin added to
-         * its positions from [marginCursor] on
+         * its positions from [marginCursor] on, and the market's description in the app's language
          */
         class GetAssetDetail(
             accountId: String,
@@ -1648,6 +1663,7 @@ abstract class ApiMethod<T> {
                 .string(accountId)
                 .string(assetId)
                 .jsonObject(historyPage(cursor, marginCursor))
+                .string(WGlobalStorage.getLangCode())
                 .build()
         }
 
@@ -1709,14 +1725,20 @@ abstract class ApiMethod<T> {
                 .build()
         }
 
-        /** Origin tokens a Near Intents swap can deposit into the perps balance. */
-        class GetDepositAssets : ApiMethod<List<MApiPerpsDepositAsset>>() {
+        /**
+         * Tokens [accountId] can deposit into the perps balance, with those that first swap to the native coin of their
+         * chain where the account can take such a route
+         */
+        class GetDepositAssets(accountId: String) :
+            ApiMethod<List<MApiPerpsDepositAsset>>() {
             override val name: String = "perpsGetDepositAssets"
             override val type: Type = Types.newParameterizedType(
                 List::class.java,
                 MApiPerpsDepositAsset::class.java
             )
-            override val arguments: String = ArgumentsBuilder().build()
+            override val arguments: String = ArgumentsBuilder()
+                .string(accountId)
+                .build()
         }
 
         class GetOpenBudget(accountId: String, draft: MApiPerpsDraftRequest) :
@@ -1740,6 +1762,36 @@ abstract class ApiMethod<T> {
             override val arguments: String = ArgumentsBuilder()
                 .string(accountId)
                 .jsObject(draft, MApiPerpsDraftRequest::class.java)
+                .build()
+        }
+
+        /**
+         * Starts the swap of a routed quote with the order it pays for, and returns once the backend follows the
+         * operation; progress arrives through `updateOperations`. The SDK keeps [enclaveToken] for the order, so the
+         * caller releases it only when this throws.
+         */
+        class StartRouteOrder(
+            accountId: String,
+            enclaveToken: String,
+            val route: MApiPerpsQuoteRoute,
+            val order: MApiFuturesRouteOrderRequest,
+            moshi: Moshi? = null
+        ) : ApiMethod<MApiOperation>() {
+            override val name: String = "futuresRouteOrderStart"
+            override val type: Type = MApiOperation::class.java
+            override val arguments: String = ArgumentsBuilder(moshi)
+                .string(accountId)
+                .string(enclaveToken)
+                .jsObject(
+                    route.quote,
+                    Types.newParameterizedType(
+                        Map::class.java,
+                        String::class.java,
+                        Any::class.java
+                    ),
+                    shouldSerializeNulls = true
+                )
+                .jsObject(order, MApiFuturesRouteOrderRequest::class.java)
                 .build()
         }
 
@@ -2098,6 +2150,7 @@ abstract class ApiMethod<T> {
                 val accountTitles: Map<String, String>,
                 val preferencesByAccountId: Map<String, Map<String, Boolean>>,
                 val isMarketingEnabled: Boolean,
+                val permissionStatus: String?,
                 val replaceAll: Boolean = true,
                 val platform: String = "android"
             )

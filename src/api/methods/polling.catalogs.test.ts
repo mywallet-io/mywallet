@@ -335,19 +335,20 @@ it('stops fallback when price rates arrive and resumes immediately when they dis
 
   const priceRates = { ...CURRENCY_RATES, EUR: '0.95' };
   replies['/assets/prices'].text = JSON.stringify({ catalogVersion: 'empty', prices: {}, rates: priceRates });
-  await jest.advanceTimersByTimeAsync(MINUTE + 1);
+  await jest.advanceTimersByTimeAsync(5 * MINUTE);
   expect(currencyRateUpdates().at(-1)).toEqual({ type: 'updateCurrencyRates', rates: priceRates });
 
-  await jest.advanceTimersByTimeAsync(5 * (MINUTE + 1));
+  await jest.advanceTimersByTimeAsync(5 * MINUTE);
+  expect(requestCount('/assets/prices')).toBe(3);
   expect(requestCount('/currency-rates')).toBe(1);
   replies['/assets/prices'].text = JSON.stringify({ catalogVersion: 'empty', prices: {} });
-  await jest.advanceTimersByTimeAsync(MINUTE + 1);
+  await jest.advanceTimersByTimeAsync(5 * MINUTE);
   expect(requestCount('/currency-rates')).toBe(2);
   expect(currencyRateUpdates().at(-1)).toEqual({ type: 'updateCurrencyRates', rates: CURRENCY_RATES });
 
   await jest.advanceTimersByTimeAsync(5 * MINUTE - 1);
   expect(requestCount('/currency-rates')).toBe(2);
-  await jest.advanceTimersByTimeAsync(2);
+  await jest.advanceTimersByTimeAsync(1);
   expect(requestCount('/currency-rates')).toBe(3);
 });
 
@@ -421,6 +422,36 @@ it.each(['/utils/get-config', '/staking/common'])(
     expect(readStakingSpy).not.toHaveBeenCalledWith('tron');
   },
 );
+
+it('polls prices every five minutes without focus and at once when it returns', async () => {
+  await startPolling();
+  setIsAppFocused(false);
+  await jest.advanceTimersByTimeAsync(5 * MINUTE - 1);
+  expect(requestCount('/assets/prices')).toBe(1);
+  await jest.advanceTimersByTimeAsync(1);
+  expect(requestCount('/assets/prices')).toBe(2);
+
+  await jest.advanceTimersByTimeAsync(2 * MINUTE);
+  expect(requestCount('/assets/prices')).toBe(2);
+  setIsAppFocused(true);
+  await jest.advanceTimersByTimeAsync(0);
+  expect(requestCount('/assets/prices')).toBe(3);
+
+  await jest.advanceTimersByTimeAsync(MINUTE);
+  expect(requestCount('/assets/prices')).toBe(4);
+});
+
+it.each(CATALOGS)('retries a failed first load of $path every minute without focus', async ({ path }) => {
+  setIsAppFocused(false);
+  replies[path].error = new Error('Offline');
+  await startPolling();
+  expect(requestCount(path)).toBe(DEFAULT_RETRIES);
+
+  delete replies[path].error;
+  await jest.advanceTimersByTimeAsync(MINUTE + 1);
+  expect(requestCount(path)).toBe(DEFAULT_RETRIES + 1);
+  expect(requestCount('/assets/prices')).toBe(1);
+});
 
 it('keeps catalog polling infrequent while the app is unfocused', async () => {
   setIsAppFocused(false);
@@ -804,6 +835,25 @@ it('sends the SDK entry price with swap assets without changing their market pri
   expect(swapUpdates().at(-1)?.tokens[ETH_USDC_MAINNET.tokenId]).toMatchObject({
     priceUsd: 0.999, priceUsdForTrade: 1,
   });
+});
+
+it('lists swap assets whose contract is the one of their ID, with the decimals of the app config', async () => {
+  const usdt = { tokenId: 'tron:TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', blockchain: 'tron', symbol: 'USDT', priceUsd: 1 };
+  replies[SWAP_PATH].text = JSON.stringify([
+    { ...usdt, contract: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', decimals: 18 },
+    { ...usdt, tokenId: 'ton:native', blockchain: 'ton', contract: 'TON', decimals: 9 },
+    { ...usdt, tokenId: 'cardano:native', blockchain: 'cardano', decimals: 6 },
+    {
+      ...usdt, tokenId: 'ethereum:0xdAC17F958D2ee523a2206206994597C13D831ec7', blockchain: 'ethereum',
+      contract: '0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599', decimals: 6,
+    },
+  ]);
+  await startPolling();
+
+  const tokens = swapUpdates().at(-1)!.tokens;
+  expect(Object.values(tokens).map(({ tokenId, decimals }) => [tokenId, decimals])).toEqual([
+    ['tron:TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', 6], ['ton:native', 9], ['cardano:native', 6],
+  ]);
 });
 
 async function startPolling() {

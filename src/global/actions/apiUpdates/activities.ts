@@ -5,7 +5,7 @@ import type {
   ApiChain,
   ApiNft,
 } from '../../../api/types';
-import type { GlobalState } from '../../types';
+import type { AccountState, GlobalState } from '../../types';
 
 import { MYWALLET_CARDS_COLLECTION } from '../../../config';
 import {
@@ -33,11 +33,13 @@ import { SEC } from '../../../api/constants';
 import { getIsTinyOrScamTransaction } from '../../helpers';
 import { runActivityUpdateInOrder } from '../../helpers/activityUpdateQueue';
 import {
+  getIsRouteRowOpen,
   selectCexSwapRefreshContextActivities,
   selectFuturesReconciliationActivities,
 } from '../../helpers/cexSwapRefresh';
-import { installCard, processCardMintingActivity, resolveCardMintFromHistory } from '../../helpers/mintCard';
-import { isLaterNftTransfer } from '../../helpers/nfts';
+import {
+  getDeliveredCard, installCard, processCardMintingActivity, resolveCardMintFromHistory,
+} from '../../helpers/mintCard';
 import { addActionHandler, getActions, getGlobal, setGlobal } from '../../index';
 import {
   addInitialAccountActivities,
@@ -53,6 +55,7 @@ import {
   replaceCurrentSwapId,
   replaceCurrentTransferId,
   replacePendingActivities,
+  settleLocalSwapRoutes,
   updateNft,
   whitelistNft,
 } from '../../reducers';
@@ -133,7 +136,7 @@ addActionHandler('apiUpdate', async (global, actions, update) => {
         // brings nothing new: the account had no history to add it to.
         const newActivities = held?.idsMain
           ? confirmedActivities.filter((activity) => !getIsActivityPending(activity)
-            && isNewActivity(activity, held.byId[activity.id]))
+            && (!held.byId[activity.id] || getIsActivityPending(held.byId[activity.id])))
           : [];
 
         updatePoisoningCacheOfAccount(global, accountId, activities);
@@ -159,11 +162,12 @@ addActionHandler('apiUpdate', async (global, actions, update) => {
           global,
           [...confirmedActivities, ...reconciliation?.patch.upsert ?? []],
         );
+        global = settleLocalSwapRoutes(global, accountId);
 
         // A snapshot carries one page, and a push comes for a change the backend sees while subscribed. A pending row
         // older than the page that settled meanwhile gets neither, so the backend is told which ones are still held.
         // More of them than it reads in one request is a cache gone stale, which reading the history again settles.
-        const heldRows = getHeldBackendActivities(selectAccountState(global, accountId)?.activities?.byId, snapshotIds);
+        const heldRows = getHeldBackendActivities(selectAccountState(global, accountId)?.activities, snapshotIds);
         if (heldRows.length > MAX_HELD_ACTIVITIES) {
           global = dropActivitiesBeyondPage(global, accountId, snapshotIds, pageChains);
         } else if (heldRows.length) {
@@ -271,6 +275,7 @@ addActionHandler('apiUpdate', async (global, actions, update) => {
           global = applyActivitiesPatch(global, accountId, reconciliation.patch);
         }
         global = forgetFuturesActivitiesWithoutTransport(global, activities);
+        global = settleLocalSwapRoutes(global, accountId);
 
         setGlobal(global);
       });
@@ -326,6 +331,7 @@ addActionHandler('apiUpdate', async (global, actions, update) => {
           ...reconciledPendingActivities ?? [],
           ...reconciliation?.patch.upsert ?? [],
         ]);
+        global = settleLocalSwapRoutes(global, accountId);
 
         const isFuturesDisabled = selectIsFuturesDisabled(global);
         notifyAboutNewActivities(
@@ -352,13 +358,15 @@ addActionHandler('apiUpdate', async (global, actions, update) => {
  * The pending rows the backend owns among the activities held beyond a snapshot: the swaps and the perps operations,
  * and the local rows of this SDK that stand for them until their backend rows come, which only those replace. A
  * pending activity of a chain is no row of the backend's, and the snapshot handling has dropped it already. A Futures
- * deposit through Near Intents is followed by its perps row: the transport never sends the swap kept for it.
+ * deposit through Near Intents is followed by its perps row: the transport never sends the swap kept for it. The rows of
+ * a route are among them until it is over, whether or not their own swaps are.
  */
-function getHeldBackendActivities(byId: Record<string, ApiActivity> | undefined, snapshotIds: ReadonlySet<string>) {
-  return Object.values(byId ?? {})
+function getHeldBackendActivities(activities: AccountState['activities'], snapshotIds: ReadonlySet<string>) {
+  return Object.values(activities?.byId ?? {})
     .filter((activity) => !snapshotIds.has(activity.id)
       && getBackendRowId(activity) !== undefined
-      && getIsActivityPendingForUser(activity));
+      && (getIsActivityPendingForUser(activity)
+        || (activity.kind === 'swap' && getIsRouteRowOpen(activities!, activity))));
 }
 
 /**
@@ -407,14 +415,6 @@ function notifyAboutNewActivities(global: GlobalState, accountId: string, newAct
   }
 }
 
-function isNewActivity(activity: ApiActivity, previous: ApiActivity | undefined) {
-  if (!previous || getIsActivityPending(previous)) return true;
-
-  // TON can send a confirmed transfer in pendingActivities. It is visible in history before it changes NFT ownership.
-  return previous.status === 'confirmed' && activity.status === 'completed'
-    && activity.kind === 'transaction' && activity.nft?.chain === 'ton';
-}
-
 /**
  * Applies what new activities change besides the histories: the ownership of their NFTs, the whitelist of a bought NFT
  * and the card minting they end. Returns the card to install once the global is set.
@@ -434,17 +434,13 @@ function applyNftEffectsOfNewActivities(
   // Ownership changes are applied from oldest to newest, so an NFT received and then sent within
   // one batch ends up not owned.
   //
-  // The stream repeats finalized activities, for example after an account switch. Those have been
+  // The stream repeats already confirmed activities, for example after an account switch. Those have been
   // applied already, and applying an old transfer again would remove an NFT that has come back since.
   for (const activity of sortActivities(activities, true)) {
     if (activity.kind !== 'transaction' || !activity.nft || activity.status === 'failed') continue;
 
-    if (!isNewActivity(activity, heldById?.[activity.id])) continue;
-    // On reconnect a later transfer may have finalized before this one.
-    if (heldById?.[activity.id]?.status === 'confirmed'
-      && Object.values(heldById).some((other) => other.status === 'completed' && isLaterNftTransfer(other, activity))) {
-      continue;
-    }
+    const knownActivity = heldById?.[activity.id];
+    if (knownActivity && !getIsActivityPending(knownActivity)) continue;
 
     // Renewing a domain or changing its records leaves the domain with the wallet
     if (DNS_TRANSACTION_TYPES.has(activity.type)) continue;
@@ -494,11 +490,13 @@ function applyNftEffectsOfNewActivities(
   //
   // A card sent later in the same batch is no longer among the account NFTs, so the next candidate
   // is installed instead.
-  const mintedCard = cardMinting.delivery?.nft;
-  const cardToInstall = [mintedCard, ...receivedCards]
-    .find((card) => card && selectAccountNftByAddress(global, accountId, card.address));
+  const mintedCard = cardMinting.delivery && getDeliveredCard(global, accountId, cardMinting.delivery);
+  const isMinted = Boolean(mintedCard) && !selectAccountNftByAddress(global, accountId, mintedCard.address)?.isOnSale;
+  const cardToInstall = isMinted
+    ? mintedCard
+    : receivedCards.find((card) => selectAccountNftByAddress(global, accountId, card.address));
 
-  return { global, cardToInstall, isMinted: Boolean(cardToInstall) && cardToInstall === mintedCard };
+  return { global, cardToInstall, isMinted };
 }
 
 async function preloadTopTokenHistory(accountId: string, chain: ApiChain) {

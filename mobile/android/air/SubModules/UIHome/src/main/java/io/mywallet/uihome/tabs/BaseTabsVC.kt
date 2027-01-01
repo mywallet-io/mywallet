@@ -65,6 +65,7 @@ import io.mywallet.app_air.walletcore.stores.TokenStore
 import io.mywallet.uihome.home.HomeVC
 import io.mywallet.uihome.home.promotion.PromotionVC
 import io.mywallet.uihome.tabs.views.HomeSearchField
+import io.mywallet.uihome.yearRecap.YearRecapExploreCard
 
 internal fun routeOpenUrlDeeplink(
     event: WalletEvent.OpenUrl,
@@ -86,6 +87,7 @@ abstract class BaseTabsVC(context: Context) :
     init {
         // The appearance settings show and arrange the tabs through the tabs' menu, in either container
         AppTabsArrangement.arranger = AppTabsMenu
+        ExploreVC.featuredCardProvider = YearRecapExploreCard
     }
 
     override val shouldDisplayBottomBar: Boolean
@@ -216,15 +218,6 @@ abstract class BaseTabsVC(context: Context) :
 
     /** Hosts the open search above the tab chrome but below the search field. */
     protected var searchOverlayNav: WNavigationController? = null
-
-    /**
-     * Whether the search stands over the tabs: its screen is up, or its field has the focus that brings it. The screen
-     * is a layer of this container and no screen of the window, so the tabs under it are not told. Reading it changes
-     * nothing.
-     */
-    internal val isSearchOverTabs: Boolean
-        get() = !searchOverlayNav?.viewControllers.isNullOrEmpty() ||
-            toolbarSearchField.editText.hasFocus()
 
     /**
      * Attaches the layer on first use. It stays transparent until [revealSearchOverlay], so a caller

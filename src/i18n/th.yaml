@@ -422,9 +422,11 @@ Minimum Received: ขั้นต่ำที่ได้รับ
 Slippage: ค่าความคลาดเคลื่อน
 $swap_from_to: แลก %from% %icon% %to%
 The exchange rate is below market value!: อัตราการแลกเปลี่ยนที่ %value% ต่ำกว่ามูลค่าตลาด!
+The exchange rate is above market value!: อัตราการแลกเปลี่ยนที่ %value% สูงกว่ามูลค่าตลาด!
 Invalid Pair: ไม่สามารถสับเปลี่ยนได้
 Unsupported Pair: คู่ที่ไม่รองรับ
 We do not recommend to perform an exchange, try to specify a lower amount.: เราไม่แนะนำให้ทำการแลกเปลี่ยน, โปรดระบุจำนวนที่ต่ำกว่านี้.
+The price of one of the tokens may be wrong. Make sure that both tokens are genuine.: ราคาของโทเคนตัวใดตัวหนึ่งอาจไม่ถูกต้อง โปรดตรวจสอบว่าโทเคนทั้งสองเป็นของแท้
 $swap_minimum_received_tooltip1: นี่คือจำนวนโทเค็นใหม่ที่ตำ่สุดที่คุณจะได้รับจากการแลกเปลี่ยนนี้ โดยพิจารณาจากสภาวะตลาดในปัจจุบัน การยอมรับความคลาดเคลื่อนของราคา และผลกระทบด้านราคาที่อาจเกิดขึ้น.
 $swap_minimum_received_tooltip2: ซึ่งเป็นจำนวนขั้นต่ำที่คาดไว้, แต่อาจจะเงื่อนไขเปลี่ยนแปลงไปในขณะที่กำลังประมวลผลระหว่างสับเปลี่ยน จำนวนมูลค่าที่ได้รับอาจจะลดลง.
 $swap_price_impact_tooltip1: นี่แสดงให้เห็นว่าการแลกเปลี่ยนของคุณอาจเปลี่ยนแปลงราคาโทเค็นได้มากเพียงใด.
@@ -2626,9 +2628,8 @@ $agent_news_all_caught_up: "🎉 คุณอ่านข่าวใหม่�
 $news_explore: "ข่าวคริปโตและสรุปข่าว"
 "PerpsAddingAmount": "กำลังเพิ่ม %amount%"
 "PerpsAddingToBalance": "ไปยังยอดคงเหลือฟิวเจอร์ส โดยปกติใช้เวลาไม่กี่นาที"
-"PerpsRiskDisclosure": "Risk Disclosure"
-"PerpsRiskDisclosureDescription": "Trading futures with leverage involves risk. Your position may be liquidated, and you could lose the entire amount you put in."
-"PerpsRiskDisclosureUnderstand": "I understand the risks."
+"PerpsRiskDisclosure": "การเปิดเผยความเสี่ยง"
+"PerpsRiskDisclosureDescription": "เลเวอเรจเพิ่มทั้งกำไรและขาดทุน สถานะของคุณอาจถูกบังคับปิด"
 "PerpsRiskDisclosureUSPerson": "I confirm that I am not a U.S. Person (as defined in Regulation S under the U.S. Securities Act of 1933), nor am I located in the United States, or acting on behalf of or for the account or benefit of a U.S. Person."
 "$perps_status_close_only": "ฟิวเจอร์สถูกจำกัดในภูมิภาคของคุณ"
 "$perps_status_restricted": "ฟิวเจอร์สไม่พร้อมใช้งานในภูมิภาคของคุณ"
@@ -2690,9 +2691,6 @@ $news_explore: "ข่าวคริปโตและสรุปข่าว"
 "New to Futures?": "เพิ่งเริ่มต้นกับฟิวเจอร์สใช่ไหม?"
 "See how it works in under 1 minute.": "เรียนรู้วิธีใช้งานในเวลาไม่ถึง 1 นาที"
 "How Futures Work": "ฟิวเจอร์สทำงานอย่างไร"
-"$perps_consent_feature_leverage": "เลเวอเรจเพิ่มทั้งกำไรและขาดทุน"
-"$perps_consent_feature_liquidation": "สถานะของคุณอาจถูกบังคับปิด"
-"$perps_consent_feature_availability": "การซื้อขายฟิวเจอร์สไม่พร้อมให้บริการในทุกภูมิภาค"
 "Opening %leverage% %side% %asset%": "กำลังเปิด %leverage% %side% %asset%"
 "%leverage% %side% %asset% Opened": "เปิด %leverage% %side% %asset% แล้ว"
 "Position Didn't Open": "เปิดสถานะไม่สำเร็จ"
@@ -2710,7 +2708,7 @@ Play: เล่น
 Pause: หยุดชั่วคราว
 "$agent_support_attach": "แนบรูปภาพหรือวิดีโอ"
 "$agent_support_logs_requested": "ฝ่ายสนับสนุนขอไฟล์บันทึกของแอป"
-"$agent_support_logs_explanation": "ไฟล์บันทึกมีข้อมูลแอปและอุปกรณ์ ตัวระบุบัญชี และกิจกรรมในแอป โดยไม่มีวลีกู้คืนหรือคีย์ของคุณ"
+"$agent_support_logs_explanation": "ไฟล์บันทึกอาจมีที่อยู่แบบเต็มของกระเป๋าเงินทั้งหมดของคุณ โดเมนที่เชื่อมโยง ที่อยู่ Telegram MFA รวมถึง ID ชื่อ และชื่อผู้ใช้ Telegram ของคุณ นอกจากนี้ยังมีข้อมูลแอปและอุปกรณ์ ตัวระบุบัญชี และกิจกรรมในแอป โดยจะไม่มีวลีกู้คืนหรือคีย์ส่วนตัวของคุณ"
 "$agent_support_logs_share": "แชร์ไฟล์บันทึก"
 "$agent_support_logs_shared": "แชร์ไฟล์บันทึกแล้ว"
 "$agent_support_logs_file": "ไฟล์บันทึก"
@@ -2927,6 +2925,7 @@ Open Saved Wallets: เปิดกระเป๋าเงินที่บั
 $agent_snow_start: "ให้หิมะตก"
 $agent_snow_stop: "หยุดหิมะ"
 $swap_safety_check_failed: "ระบบระงับการแลกเปลี่ยนนี้เพื่อความปลอดภัย ไม่มีการส่งเงินออกไป"
+$domain_other_chain_address_warning: "%domain% ไม่มีที่อยู่บน %chain% จึงใช้ที่อยู่บน %address_chain% แทน โปรดตรวจสอบว่าผู้รับเข้าถึงที่อยู่นี้บนเครือข่ายนี้ได้"
 $year_recap_banner_title: "สรุปปี %year% ของคุณ"
 $year_recap_banner_text: "การแลกเปลี่ยน การโอน การสเต็ก และอื่น ๆ"
 $year_recap_banner_button: "ดูเลย"
@@ -2982,3 +2981,14 @@ $import_discovery_incomplete: "เครือข่ายเหล่านี�
 push_year_recap_title: "สรุปปี %year% ของคุณ"
 push_year_recap_body: "การแลกเปลี่ยน การโอน การสเต็ก และอื่น ๆ"
 "PerpsOrderNotSigned": "ไม่ได้ลงนามคำสั่งซื้อขายนี้ เนื่องจากข้อมูลไม่ผ่านการตรวจสอบ ไม่มีการส่งข้อมูลหรือเงินออกไป"
+
+Wallet Recovery: "กู้คืนกระเป๋าเงิน"
+$wallet_selection_unavailable: "ไม่สามารถระบุได้ว่าเลือกกระเป๋าเงินใดไว้ ลองอีกครั้งหรือเปิด “กู้คืนกระเป๋าเงิน”"
+"Another Key Can Spend Your Funds": "คีย์อื่นสามารถใช้เงินของคุณได้"
+"$other_key_warning_text": "ผู้ที่มีคีย์อื่นสามารถส่งเงินของคุณบน %chain% ได้**โดยไม่ต้องให้คุณยืนยัน** หากคุณไม่ได้ตั้งค่านี้เอง ให้ย้ายเงินไปยังกระเป๋าที่มีคำลับชุดใหม่"
+"$perps_risk_disclosure_consent": "เมื่อดำเนินการต่อ คุณยอมรับความเสี่ยงเหล่านี้ ยอมรับ%terms%ของเรา และยืนยันว่าคุณไม่ใช่บุคคลสหรัฐฯ และไม่ได้อยู่ในสหรัฐอเมริกาหรือภูมิภาคอื่นที่ถูกจำกัด"
+"$perps_risk_disclosure_terms": "ข้อกำหนดการใช้งาน"
+Agree and Continue: ยอมรับและดำเนินการต่อ
+Step %number%: ขั้นตอนที่ %number%
+Starts after step %number%: เริ่มหลังจากขั้นตอนที่ %number%
+$swap_route_step_note: "จำนวนที่แน่นอน ค่าธรรมเนียม และลิงก์ธุรกรรมจะปรากฏเมื่อขั้นตอนเริ่มขึ้น"

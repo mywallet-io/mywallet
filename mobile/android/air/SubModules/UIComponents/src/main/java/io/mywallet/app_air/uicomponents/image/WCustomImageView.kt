@@ -223,16 +223,17 @@ open class WCustomImageView @JvmOverloads constructor(
         if (content == this.content && lowResUrl == this.lowResUrl) return
         isImageShown = false
         lastRatioSize = -1
-        buildHierarchy(content)
-        buildController(content, lowResUrl = lowResUrl)
         this.chainDrawable = if (content.subImageRes != 0) {
             AppCompatResources.getDrawable(context, content.subImageRes)
         } else {
             null
         }
-
         this.content = content
         this.lowResUrl = lowResUrl
+
+        // Last, as a URL that cannot be requested fails right here, and `onFailure` may set another content
+        buildHierarchy(content)
+        buildController(content, lowResUrl = lowResUrl)
         invalidate()
         handleDrawableReplaced()
     }
@@ -379,6 +380,9 @@ open class WCustomImageView @JvmOverloads constructor(
                 val size = minOf(measuredWidth, measuredHeight).toFloat()
                 RoundingParams.fromCornersRadius(size * rounding.ratio)
             }
+        }.apply {
+            // Without it, Fresco draws a rounded picture by the nearest pixels, which leaves jagged edges
+            paintFilterBitmap = true
         }
 
     private fun getPlaceholderDrawable(content: Content): Drawable? = when (content.image) {

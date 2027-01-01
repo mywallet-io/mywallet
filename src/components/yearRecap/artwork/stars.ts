@@ -13,9 +13,11 @@ import {
 } from '../glass/math';
 import { GlassCounter } from '../glass/numbers';
 import { createPose } from '../glass/pose';
+import { giveWay } from '../glass/slices';
 import { createSnowbank, getSnowHeight } from '../glass/snowbank';
 import { createEvenTint, SURFACES, TINTS } from '../glass/surfaces';
-import { addTurned } from '../glass/turntable';
+import { createTurnPose } from '../glass/turntable';
+import { inWorkshop } from '../glass/workshop';
 import { createTelegramStar, STAR_MESH_RADIUS } from './telegramStar';
 
 interface StarsOptions {
@@ -103,24 +105,29 @@ const SHOWER_START = 1.3;
 const SHOWER_PERIOD = 6.5;
 const SHOWER_DEPTH = -110;
 
+const makeParts = inWorkshop('stars', async () => ({
+  star: await createTelegramStar({
+    snowThickness: STAR_SNOW / STAR_RADIUS, snowSteepness: STAR_SNOW_STEEPNESS, colorCount: SPRINKLE_TINTS.length,
+  }),
+  bank: await createSnowbank(BANK),
+}));
+
 /**
  * The number of Telegram Stars under a large golden star with sprinkles, which has fallen into the snow with smaller
  * ones around it
  */
-export function createStarsArtwork(typesetter: GlassTypesetter, {
+export async function createStarsArtwork(typesetter: GlassTypesetter, {
   title, count, unit, format,
-}: StarsOptions): GlassArtwork {
-  const star = createTelegramStar();
-  const snow = star.createSnow(STAR_SNOW / STAR_RADIUS, STAR_SNOW_STEEPNESS);
-  const sprinkles = star.createSprinkles(SPRINKLE_TINTS.length);
-  const bank = createSnowbank(BANK);
+}: StarsOptions): Promise<GlassArtwork> {
+  const { star: { bodies, snow, sprinkles }, bank } = await makeParts();
   const pileHeights = PILE.map(({ place, lift }) => (getSnowHeight(BANK, place) ?? 0) + lift);
+  await giveWay();
   const number = new GlassCounter(typesetter, {
     title, value: count, unit, format: (value) => format(Math.round(value)),
   });
 
   function placeStar(pose: GlassPose) {
-    return star.bodies.map((mesh): GlassBody => ({
+    return bodies.map((mesh): GlassBody => ({
       mesh, pose, tint: GOLD, surface: SURFACES.enamel,
     }));
   }
@@ -129,10 +136,10 @@ export function createStarsArtwork(typesetter: GlassTypesetter, {
     const fall = clamp(moment.time / STAR_FALL, 0, 1);
     const elapsed = moment.time - STAR_FALL;
     const foot = GROUND.place(createPose([0, (top + STAR_RADIUS) * (1 - fall * fall), STAR_FOOT_DEPTH], {
-      roll: STAR_ROLL + 6 * settle(elapsed, 1.1, 3.2) + 0.8 * moment.sway(5.6),
+      roll: STAR_ROLL + 6 * settle(elapsed, 1.1, 3.2),
     }));
     const pose = foot.place(createPose([0, STAR_HEIGHT, 0], {
-      yaw: STAR_YAW + 5 * moment.sway(6.8), scale: STAR_RADIUS / STAR_MESH_RADIUS,
+      yaw: STAR_YAW, scale: STAR_RADIUS / STAR_MESH_RADIUS,
     }));
     frame.addLights({
       kind: 'glow',
@@ -205,7 +212,7 @@ export function createStarsArtwork(typesetter: GlassTypesetter, {
       });
       addStar(scene, top, moment);
       PILE.forEach((_, index) => addPiledStar(scene, index, top, moment));
-      addTurned(frame, scene, moment.turn, GROUND);
+      frame.addScene(scene, createTurnPose(GROUND, moment.turn));
       addSnowfall(frame, moment, board.screen);
       number.addTo(frame, moment, board);
 

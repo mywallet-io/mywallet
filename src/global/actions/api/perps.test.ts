@@ -15,6 +15,7 @@ import type {
 } from '../../../api/types';
 import type { Account, GlobalState, PerpsTradeState } from '../../types';
 
+import { FUTURES_TERMS_VERSION } from '../../../config';
 import Deferred from '../../../util/Deferred';
 import { buildPerpsMarketFixture } from '../../../../tests/helpers/perpsMarket';
 import { callApi, callApiWithThrow, onApiReady } from '../../../api';
@@ -215,7 +216,7 @@ function buildQuote(quote: Partial<ApiPerpsQuote> = {}) {
 function setRiskDisclosureAccepted() {
   currentGlobal = {
     ...currentGlobal,
-    settings: { ...currentGlobal.settings, acceptedTermsVersions: { futures: 1 } },
+    settings: { ...currentGlobal.settings, acceptedTermsVersions: { futures: FUTURES_TERMS_VERSION } },
   };
 }
 
@@ -1090,7 +1091,9 @@ describe('submitFuturesRouteOrder', () => {
 
   it('holds the order to the least its deposit credits, as the review showed it', async () => {
     // At the least delivery of the swap the deposit credits 13.57 USDC
-    const minimum = { amountIn: '18.5', depositAmount: '13.57', notional: '25', collateral: '12.5' };
+    const minimum = {
+      amountIn: '18.5', depositAmount: '13.57', orderSize: '0.00025', notional: '25', collateral: '12.5',
+    };
     const quote = setRouteReview({
       route: { tokenId: 'ton:EQDUST', symbol: 'DUST', decimals: 9, amountIn: '1000', quote: routeQuote, minimum },
     } as Partial<ApiPerpsQuote>);
@@ -1101,13 +1104,13 @@ describe('submitFuturesRouteOrder', () => {
     );
 
     expect(callApiWithThrow).toHaveBeenCalledWith('futuresRouteOrderStart', ACCOUNT_ID, 'token', routeQuote,
-      expect.objectContaining({ kind: 'open', minAmount: '13.57' }));
+      expect.objectContaining({ kind: 'open', minAmount: '13.57', orderSize: '0.00025' }));
   });
 
   it('starts an increase of the open position as one, with the side and the leverage of the position', async () => {
     const minimum = { amountIn: '18.5', depositAmount: '13.5', notional: '1135', collateral: '113.5' };
     const quote = setRouteReview({
-      kind: 'increase', side: 'short', leverage: 10, previousCollateral: '100',
+      kind: 'increase', side: 'short', leverage: 10, previousCollateral: '100', previousSize: '0.01',
       route: { tokenId: 'ton:EQDUST', symbol: 'DUST', decimals: 9, amountIn: '1000', quote: routeQuote, minimum },
     } as Partial<ApiPerpsQuote>);
     setTrade({ kind: 'edit', quote, depositTokenId: 'ton:EQDUST' });
@@ -1119,7 +1122,7 @@ describe('submitFuturesRouteOrder', () => {
 
     expect(callApiWithThrow).toHaveBeenCalledWith('futuresRouteOrderStart', ACCOUNT_ID, 'token', routeQuote, {
       kind: 'increase', assetId: BTC_ASSET_ID, side: 'short', leverage: 10, price: '100500', minAmount: '13.5',
-      slippage: 0.02,
+      previousCollateral: '100', previousSize: '0.01', slippage: 0.02,
     });
     expect(currentGlobal.perps.trade).toBeUndefined();
   });
@@ -1923,6 +1926,55 @@ describe('confirmPerpsTrade', () => {
     getHandler('confirmPerpsTrade')(currentGlobal, buildActions(), { quoteId: 'quote-1' });
 
     expect(currentGlobal.perps.trade?.step).toBe('password');
+  });
+
+  it.each([
+    ['too little of the token', { 'ton:EQDUST': 19_000000000n, 'ton:native': 1_000000000n },
+      { step: 'review', error: 'PerpsInsufficientDeposit', errorDetails: { symbol: 'DUST', availableBalance: '19' } }],
+    ['none of the token', { 'ton:native': 1_000000000n },
+      { step: 'review', error: 'PerpsInsufficientDeposit', errorDetails: { symbol: 'DUST', availableBalance: '0' } }],
+    ['too little for the fee of the swap', { 'ton:EQDUST': 20_000000000n, 'ton:native': 49_000000n },
+      { step: 'review', error: 'PerpsInsufficientDeposit', errorDetails: { feeTokenId: 'ton:native' } }],
+    ['enough of both', { 'ton:EQDUST': 20_000000000n, 'ton:native': 50_000000n }, { step: 'password' }],
+  ])('asks for a password of an order through a route by what the wallet holds: %s', (_, byTokenId, trade) => {
+    const quote = buildQuote({
+      funding: 'nearIntents',
+      swapDeposit: {
+        tokenId: 'ton:native', symbol: 'GRAM', decimals: 9, blockchain: 'ton', amountIn: '9', amountOut: '18',
+      },
+      route: {
+        tokenId: 'ton:EQDUST', symbol: 'DUST', decimals: 9, amountIn: '20',
+        quote: { networkFeeByChain: { ton: '0.05' } },
+      },
+    } as Partial<ApiPerpsQuote>);
+    setTrade({ step: 'review', quote, depositTokenId: 'ton:EQDUST' });
+    setRiskDisclosureAccepted();
+    currentGlobal = {
+      ...currentGlobal,
+      byAccountId: {
+        ...currentGlobal.byAccountId,
+        [ACCOUNT_ID]: { ...currentGlobal.byAccountId[ACCOUNT_ID], balances: { byTokenId } },
+      },
+    } as GlobalState;
+
+    getHandler('confirmPerpsTrade')(currentGlobal, buildActions(), { quoteId: 'quote-1' });
+
+    expect(currentGlobal.perps.trade).toMatchObject(trade);
+  });
+
+  it('asks for a new quote instead of a password while the balances behind a route are loading', () => {
+    const quote = buildQuote({ route: { tokenId: 'ton:EQDUST', symbol: 'DUST', decimals: 9, amountIn: '20' } } as
+      Partial<ApiPerpsQuote>);
+    setTrade({ step: 'review', quote, depositTokenId: 'ton:EQDUST' });
+    setRiskDisclosureAccepted();
+    const { balances, ...accountState } = currentGlobal.byAccountId[ACCOUNT_ID];
+    currentGlobal = { ...currentGlobal, byAccountId: { ...currentGlobal.byAccountId, [ACCOUNT_ID]: accountState } };
+    const actions = buildActions();
+
+    getHandler('confirmPerpsTrade')(currentGlobal, actions, { quoteId: 'quote-1' });
+
+    expect(currentGlobal.perps.trade?.step).toBe('review');
+    expect(actions.preparePerpsTrade).toHaveBeenCalledWith({ isReviewChange: true });
   });
 
   it('takes a new quote instead of authorizing one with another slippage than the review shows', () => {

@@ -11,12 +11,16 @@ import { GlassFrame } from '../glass/frame';
 import { add2, add3, subtract2 } from '../glass/math';
 import { GlassCounter } from '../glass/numbers';
 import { createPose } from '../glass/pose';
+import { giveWay } from '../glass/slices';
 import { createSnowbank, getSnowHeight } from '../glass/snowbank';
 import { SURFACES, TINTS } from '../glass/surfaces';
-import { addTurned } from '../glass/turntable';
-import { createCandyCane, getIsUnderCandyCane } from './candyCane';
-import { createConfetti } from './confetti';
-import { createBow, createPresent, getIsOverPresent } from './present';
+import { createTurnPose } from '../glass/turntable';
+import { inWorkshop } from '../glass/workshop';
+import { createCandyCane, getIsUnderCandyCane, makeCandyCaneParts } from './candyCane';
+import { createConfetti, makeConfettiParts } from './confetti';
+import {
+  createBow, createPresent, getIsOverPresent, makePresentParts,
+} from './present';
 
 interface GiftsOptions {
   /** Over the number */
@@ -78,19 +82,28 @@ const UNIT_HEIGHT = 0.88;
 /** How far from the edges of the lower lid and from the upper box confetti comes down between them */
 const LEDGE_MARGIN = 7;
 
+const makeParts = inWorkshop('gifts', async () => ({
+  bank: await createSnowbank(BANK),
+  lower: makePresentParts(LOWER_SIZE),
+  upper: makePresentParts(UPPER_SIZE),
+  bow: createBow(),
+  cane: await makeCandyCaneParts(),
+  confetti: makeConfettiParts(),
+}));
+
 /**
  * The number of Telegram gifts under two boxes that fall on top of each other beside a candy cane, in a shower of
  * confetti
  */
-export function createGiftsArtwork(typesetter: GlassTypesetter, {
+export async function createGiftsArtwork(typesetter: GlassTypesetter, {
   title, count, unit, format,
-}: GiftsOptions): GlassArtwork {
-  const bank = createSnowbank(BANK);
-  const lower = createPresent(LOWER_SIZE, LOWER_FOIL);
-  const upper = createPresent(UPPER_SIZE, UPPER_FOIL);
-  const bow = createBow();
-  const cane = createCandyCane();
-  const confetti = createConfetti((place) => getConfettiFloor(place, lower.ribbonTop));
+}: GiftsOptions): Promise<GlassArtwork> {
+  const { bank, bow, ...parts } = await makeParts();
+  const lower = createPresent(LOWER_SIZE, LOWER_FOIL, parts.lower);
+  const upper = createPresent(UPPER_SIZE, UPPER_FOIL, parts.upper);
+  const cane = createCandyCane(parts.cane);
+  const confetti = createConfetti(parts.confetti, (place) => getConfettiFloor(place, lower.ribbonTop));
+  await giveWay();
   const number = new GlassCounter(typesetter, {
     title, value: count, unit, unitHeight: UNIT_HEIGHT, format: (value) => format(Math.round(value)),
   });
@@ -132,7 +145,7 @@ export function createGiftsArtwork(typesetter: GlassTypesetter, {
       }
       scene.addBodies(...cane.place(GROUND, maxY, time - CANE_START), ...confetti.place(GROUND, time));
       addSplash(scene, landed);
-      addTurned(frame, scene, moment.turn, GROUND);
+      frame.addScene(scene, createTurnPose(GROUND, moment.turn));
       addSnowfall(frame, moment, board.screen);
       number.addTo(frame, moment, board);
 

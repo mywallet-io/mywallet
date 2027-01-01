@@ -76,7 +76,7 @@ import { getChainConfig, getIsSupportedChain } from '../../util/chain';
 import { DAY, MINUTE, SECOND } from '../../util/dateFormat';
 import { fromDecimal, isValidTokenDecimals } from '../../util/decimals';
 import { classifyFetchFailure, computeRetryBackoffMs } from '../../util/fetch';
-import { omitUndefined, unique } from '../../util/iteratees';
+import { omit, omitUndefined, unique } from '../../util/iteratees';
 import { logDebugError } from '../../util/logs';
 import memoize from '../../util/memoize';
 import { pause } from '../../util/schedulers';
@@ -148,9 +148,11 @@ const PERPS_GASLESS_REFUSALS: readonly string[] = [
 const PERPS_DEPOSIT_OUTCOME_UNKNOWN: readonly string[] = [EvmSmartAccountError.UserOperationPending];
 // The credit of a later attempt lands no sooner: it is built, signed and sent first, and a burn takes longer to arrive
 const PERPS_DEPOSIT_CANCEL_WAIT_MS = 10 * SECOND;
-const PERPS_ORDER_TOO_SMALL_MESSAGE = /^Order value too small for \S+$/;
+const PERPS_ORDER_TOO_SMALL_MESSAGE = /^Order value (too small for \S+$|must be at least )/;
+const PERPS_ORDER_SIZE_ROUNDING_MESSAGE = /^Order size rounds to zero /;
+// No provider gave a quote of the payment token: it refused, failed, or the backend held the request back
 const PERPS_ROUTE_UNAVAILABLE_MESSAGE
-  = /^(Near Intents|Relay) is not quoting this pair right now$|^Origin asset is not available through /;
+  = /^(Near Intents|Relay) (is not quoting this pair right now$|quote failed: )|^Origin asset is not available /;
 const DEPOSIT_ASSETS_MAX_AGE = 10 * MINUTE;
 
 let onUpdate: OnApiUpdate | undefined;
@@ -158,7 +160,12 @@ let onUpdate: OnApiUpdate | undefined;
  * The deposit assets the backend listed last, for the exchange each one goes through, and the chains whose other
  * tokens pay through a Futures route
  */
-let depositAssets: { assets: ApiPerpsDepositAsset[]; routeChains: string[]; fetchedAt: number } | undefined;
+let depositAssets: {
+  assets: ApiPerpsDepositAsset[]; routeChains: string[]; fetchedAt: number;
+} | undefined;
+let depositAssetsRequestId = 0;
+/** Answers to this request and those before it no longer replace the list */
+let settledDepositAssetsRequestId = 0;
 
 export function initPerps(_onUpdate: OnApiUpdate) {
   onUpdate = _onUpdate;
@@ -215,6 +222,8 @@ export type PerpsExecutionHooks = {
     updateLeverage?: ApiPerpsExchangeActionPayload;
     updateIsolatedMargin?: ApiPerpsExchangeActionPayload;
   }) => void;
+  /** When the review the user confirmed expires. Nothing of a swap deposit is signed past it */
+  reviewExpiresAt?: number;
   /** Runs once the build of a swap deposit is checked, before anything is signed. A rejection signs nothing */
   beforeSigning?: () => Promise<void>;
   onSubmitting?: () => void;
@@ -690,6 +699,25 @@ export async function isPerpsRouteDeposit(accountId: string, deposit: { tokenId:
   return canAccountTakeRoutes(await fetchStoredAccount(accountId));
 }
 
+/**
+ * Whether a token whose swap deposit was just refused pays through a route by now. The backend takes such a token off
+ * the list with the refusal, so the list read before it no longer counts.
+ */
+export async function hasPerpsDepositMovedToRoute(
+  accountId: string, deposit: { tokenId: string; blockchain: string },
+) {
+  depositAssets = undefined;
+  settledDepositAssetsRequestId = depositAssetsRequestId;
+  try {
+    await perpsGetDepositAssets();
+  } catch (err) {
+    logDebugError('hasPerpsDepositMovedToRoute', err);
+    return false;
+  }
+
+  return isPerpsRouteDeposit(accountId, deposit);
+}
+
 /** The native coin of a chain as a swap deposit takes it, which a route delivers for the order */
 export async function findPerpsNativeDepositAsset(chain: string) {
   const listed = await readFreshDepositAssets('findPerpsNativeDepositAsset');
@@ -699,12 +727,13 @@ export async function findPerpsNativeDepositAsset(chain: string) {
 
 /** The list the backend gave last, read again once it is old. A list that cannot be read is no list */
 async function readFreshDepositAssets(caller: string) {
-  if (!depositAssets || Date.now() - depositAssets.fetchedAt > DEPOSIT_ASSETS_MAX_AGE) {
+  const previous = depositAssets;
+  if (!previous || Date.now() - previous.fetchedAt > DEPOSIT_ASSETS_MAX_AGE) {
     try {
       await perpsGetDepositAssets();
     } catch (err) {
       // An old list may name an exchange the backend no longer offers for the token
-      depositAssets = undefined;
+      if (depositAssets === previous) depositAssets = undefined;
       logDebugError(caller, err);
     }
   }
@@ -723,6 +752,7 @@ function isNativeDepositId(tokenId: string) {
  * signs the order without the user. Such a token pays only for an open or an increase.
  */
 export async function perpsGetDepositAssets(accountId?: string): Promise<ApiPerpsDepositAsset[]> {
+  const requestId = ++depositAssetsRequestId;
   const response = await callBackendGet<{ assets?: unknown; routeChains?: unknown }>('/perps/depositAssets');
 
   if (!Array.isArray(response?.assets)) throw new Error('PerpsIncompleteData');
@@ -741,7 +771,11 @@ export async function perpsGetDepositAssets(accountId?: string): Promise<ApiPerp
       IS_NEAR_INTENTS_DEPOSIT_SUPPORTED
       || assets.some(({ blockchain, tokenId }) => blockchain === chain && isNativeDepositId(tokenId))
     )) : [];
-  depositAssets = { assets, routeChains, fetchedAt: Date.now() };
+  // Two requests can end out of order
+  if (requestId > settledDepositAssetsRequestId) {
+    settledDepositAssetsRequestId = requestId;
+    depositAssets = { assets, routeChains, fetchedAt: Date.now() };
+  }
 
   if (!accountId || !routeChains.length) return assets;
 
@@ -839,6 +873,7 @@ async function callPerpsEstimate<T extends object>(
 
 function getPerpsEstimateErrorCode(message: string) {
   if (PERPS_ORDER_TOO_SMALL_MESSAGE.test(message)) return 'PerpsOrderTooSmall';
+  if (PERPS_ORDER_SIZE_ROUNDING_MESSAGE.test(message)) return 'PerpsOrderSizeRounding';
   if (PERPS_ROUTE_UNAVAILABLE_MESSAGE.test(message)) return 'PerpsRouteUnavailable';
 
   return undefined;
@@ -1585,12 +1620,19 @@ async function completeSwapDeposit(
   const depositAmount = deposit.minAmountOut ?? deposit.amountOut;
   // The exchange waits for `depositAmount` before it places the order, so 1Click has to guarantee that much as well
   const guaranteed = Big(depositAmount).gt(minCredit) ? depositAmount : minCredit;
-  const expiresAt = await checkSwapDepositAddress(accountId, build.address, origin, deposit, guaranteed);
+  const expiresAt = Math.min(
+    await checkSwapDepositAddress(accountId, build.address, origin, deposit, guaranteed),
+    hooks.reviewExpiresAt ?? Infinity,
+  );
+  // The request to 1Click may have outlasted the review
+  if (!(expiresAt > Date.now())) throw new Error('PerpsQuoteExpired');
   await hooks.beforeSigning?.();
 
   const signer = await wallet.unlock(enclaveToken);
 
   if ('error' in signer) return signer;
+  // The hook and the unlock take time as well
+  if (!(expiresAt > Date.now())) throw new Error('PerpsQuoteExpired');
 
   const signed = await signPerpsBuild(signer, build, expectedIsolatedMarginNtli !== undefined ? {
     action: false,
@@ -1829,7 +1871,8 @@ export async function executePerpsModifyPosition(
   const wallet = await resolvePerpsWallet(accountId, request.address);
   if ('error' in wallet) return wallet;
 
-  let buildRequest = request;
+  // The size alone tells what a reduction sells. A backend that ignores it then refuses the build
+  let buildRequest = request.reduceOnly ? omit(request, ['depositAmount']) : request;
   if (!request.reduceOnly && request.leverage !== undefined) {
     const resolved = await resolveLeverageChange(request, request.leverage, reviewedMarginAmount);
     if ('error' in resolved) return resolved;

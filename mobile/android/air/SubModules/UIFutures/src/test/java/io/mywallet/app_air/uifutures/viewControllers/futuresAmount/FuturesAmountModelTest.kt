@@ -1,5 +1,6 @@
 package io.mywallet.app_air.uifutures.viewControllers.futuresAmount
 
+import android.content.ContextWrapper
 import io.mywallet.app_air.uicomponents.helpers.futuresShownProfitLoss
 import io.mywallet.app_air.uicomponents.helpers.toFuturesShownProfitLossString
 import io.mywallet.app_air.uifutures.viewControllers.futures.helpers.toCoinAmountString
@@ -12,7 +13,11 @@ import io.mywallet.app_air.uifutures.viewControllers.withPerpsCache
 import io.mywallet.app_air.uiswap.screens.tokenTrade.TokenTradeAmountInput
 import io.mywallet.app_air.walletbasecontext.localization.LocaleController
 import io.mywallet.app_air.walletbasecontext.models.MBaseCurrency
+import io.mywallet.app_air.walletbasecontext.utils.ApplicationContextHolder
 import io.mywallet.app_air.walletcore.WalletCore
+import io.mywallet.app_air.walletcore.models.MToken
+import io.mywallet.app_air.walletcore.models.blockchain.MBlockchain
+import io.mywallet.app_air.walletcore.moshi.MApiPerpsDepositAsset
 import io.mywallet.app_air.walletcore.moshi.MApiPerpsFundingRequirements
 import io.mywallet.app_air.walletcore.moshi.MApiPerpsLeverage
 import io.mywallet.app_air.walletcore.moshi.MApiPerpsListedAsset
@@ -20,9 +25,12 @@ import io.mywallet.app_air.walletcore.moshi.MApiPerpsMarginEstimate
 import io.mywallet.app_air.walletcore.moshi.MApiPerpsNativePosition
 import io.mywallet.app_air.walletcore.moshi.MApiPerpsPosition
 import io.mywallet.app_air.walletcore.moshi.MApiPerpsQuote
+import io.mywallet.app_air.walletcore.moshi.MApiPerpsQuoteRoute
 import io.mywallet.app_air.walletcore.moshi.MApiPerpsSide
+import io.mywallet.app_air.walletcore.moshi.MApiPerpsSwapDepositQuote
 import io.mywallet.app_air.walletcore.moshi.PERPS_FUNDING_BALANCE
 import io.mywallet.app_air.walletcore.moshi.PERPS_PAYMENT_TOKEN_ID
+import io.mywallet.app_air.walletcore.moshi.PERPS_QUOTE_INCREASE
 import io.mywallet.app_air.walletcore.moshi.PERPS_QUOTE_MARGIN_REMOVAL
 import io.mywallet.app_air.walletcore.moshi.PERPS_QUOTE_OPEN
 import io.mywallet.app_air.walletcore.stores.BalanceStore
@@ -31,6 +39,7 @@ import io.mywallet.app_air.walletcore.stores.TokenStore
 import java.math.BigDecimal
 import java.math.BigInteger
 import java.util.concurrent.ConcurrentHashMap
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -42,9 +51,17 @@ class FuturesAmountModelTest {
     private lateinit var previousCurrency: MBaseCurrency
     private var previousRates: Map<String, Double>? = null
     private var wasAssetsCacheRead = false
+    private val previousContext = applicationContextField().get(null)
 
     @Before
     fun startInDollars() {
+        // The default token list, loaded with the first `MToken`, depends on the app's package
+        applicationContextField().set(
+            null,
+            object : ContextWrapper(null) {
+                override fun getPackageName() = "io.mywallet.test"
+            }
+        )
         initializeEmptyWalletStorage()
         previousCurrency = WalletCore.baseCurrency
         previousRates = TokenStore.currencyRates
@@ -60,6 +77,7 @@ class FuturesAmountModelTest {
         WalletCore.baseCurrency = previousCurrency
         TokenStore.currencyRates = previousRates
         assetsCacheReadFlag().setBoolean(null, wasAssetsCacheRead)
+        applicationContextField().set(null, previousContext)
     }
 
     @Test
@@ -127,6 +145,183 @@ class FuturesAmountModelTest {
 
         // $200 is €170.467: €170.47 asks for $200.0035, cut down to $200, and €170.46 for $199.99
         assertEquals("170.47", model.input.text)
+    }
+
+    @Test
+    fun aRetriedRouteOrderKeepsItsTokenAndTheMarginOfThePosition() {
+        walletBalances()[ACCOUNT_ID] = ConcurrentHashMap()
+        val token = MApiPerpsDepositAsset(
+            tokenId = "ton-usdt",
+            symbol = "USDT",
+            name = "Tether USD",
+            decimals = 6,
+            blockchain = "ton",
+            priceUsd = 1.0,
+            sources = listOf("route")
+        )
+        val prefill = FuturesOrderPrefill(margin = null, leverage = 10, null, deposit = token)
+        val edit = FuturesEditPositionModel(POSITION.copy(collateral = "19.886434"), ACCOUNT_ID)
+        val open = FuturesOpenPositionModel(ASSET, MApiPerpsSide.LONG, ACCOUNT_ID)
+        edit.prefill(prefill)
+        open.prefill(prefill.copy(margin = 0.0))
+
+        for (catalogue in listOf(listOf(token.copy(priceUsd = 1.01)), emptyList())) {
+            edit.setDepositAssets(catalogue)
+            edit.preselectFunding()
+            open.setDepositAssets(catalogue)
+        }
+
+        assertFalse(edit.isChanged)
+        assertEquals(0.0, edit.marginDelta, 0.0)
+        assertEquals(token.tokenId, edit.selectedDeposit?.tokenId)
+        assertFalse(edit.isFundedFromBalance)
+        assertEquals(token.tokenId, open.selectedDeposit?.tokenId)
+        assertFalse(open.isFundedFromBalance)
+        walletBalances().remove(ACCOUNT_ID)
+    }
+
+    @Test
+    fun aRoutedQuoteEndsWithTheMarginItCountsFromAndNotWithThePrice() {
+        val token = MApiPerpsDepositAsset(
+            tokenId = "ton-usdt",
+            symbol = "USDT",
+            name = "Tether USD",
+            decimals = 6,
+            blockchain = "ton",
+            priceUsd = 1.0,
+            sources = listOf("route")
+        )
+        fun form(position: MApiPerpsNativePosition = POSITION) =
+            FuturesEditPositionModel(position, ACCOUNT_ID).apply {
+                prefill(FuturesOrderPrefill(margin = null, leverage = 10, null, deposit = token))
+                userEditedInput(TokenTradeAmountInput("150"))
+                setEstimate(draft, INCREASE)
+            }
+        val model = form()
+        assertTrue(model.isPaidThroughRoute)
+        assertFalse(model.isEstimating)
+
+        val moved = POSITION.raw.copy(unrealizedPnl = "12", marginUsed = "112")
+        assertFalse(model.refreshPosition(POSITION.copy(equity = "112", raw = moved)))
+        assertFalse(model.refreshPosition(POSITION.copy(collateral = "100.000001")))
+        assertEquals(INCREASE, model.currentResult)
+
+        val revision = model.positionRevision
+        assertTrue(model.refreshPosition(POSITION.copy(collateral = "125")))
+        assertTrue(model.isEstimating)
+        assertEquals(null, model.currentResult)
+        // The answer of the request made for the old margin
+        model.setEstimate(model.draft, INCREASE, revision)
+        assertTrue(model.isEstimating)
+        model.setEstimate(model.draft, INCREASE, model.positionRevision)
+        assertFalse(model.isEstimating)
+
+        // Steps too small to matter one by one add up
+        assertFalse(model.refreshPosition(POSITION.copy(collateral = "125.006")))
+        assertTrue(model.refreshPosition(POSITION.copy(collateral = "125.012")))
+
+        val crossRaw = POSITION.raw.copy(leverage = MApiPerpsLeverage("cross", 10.0))
+        val cross = form(POSITION.copy(raw = crossRaw))
+        assertFalse(cross.refreshPosition(POSITION.copy(collateral = "125", raw = crossRaw)))
+        assertEquals(INCREASE, cross.currentResult)
+    }
+
+    @Test
+    fun aRoutedIncreaseOfAChangedPositionDoesNotReachItsReview() {
+        val model = FuturesEditPositionModel(POSITION, ACCOUNT_ID).apply {
+            prefill(FuturesOrderPrefill(margin = null, leverage = 10, null, deposit = USDT))
+            userEditedInput(TokenTradeAmountInput("150"))
+        }
+        val direct = quote("0.01").copy(kind = PERPS_QUOTE_INCREASE)
+        val routed = direct.copy(route = ROUTE)
+        assertFalse(model.draft.isCheckedByForm(direct))
+        assertTrue(model.draft.isCheckedByForm(routed))
+
+        val revision = model.positionRevision
+        model.refreshPosition(POSITION.copy(collateral = "80"))
+        model.setEstimate(model.draft, FuturesQuoteResult(routed, null), revision)
+        assertFalse(model.canReview)
+        assertTrue(model.isEstimating)
+    }
+
+    @Test
+    fun aRoutedEstimateHeldByFundsWaitsForItsTurnWhenTheBalanceChanges() {
+        walletBalances()[ACCOUNT_ID] = ConcurrentHashMap()
+        val short = FuturesQuoteResult(null, "PerpsInsufficientDeposit")
+        fun form(deposit: MApiPerpsDepositAsset) =
+            FuturesEditPositionModel(POSITION, ACCOUNT_ID).apply {
+                prefill(FuturesOrderPrefill(margin = null, leverage = 10, null, deposit = deposit))
+                userEditedInput(TokenTradeAmountInput("150"))
+                setEstimate(draft, short)
+            }
+        val routed = form(USDT)
+        assertTrue(routed.isHeldByFunds)
+        assertFalse(routed.requotesOnBalance)
+        assertTrue(form(USDT.copy(sources = listOf("relay"))).requotesOnBalance)
+
+        routed.setEstimate(
+            routed.draft,
+            FuturesQuoteResult(
+                quote("0.01").copy(kind = PERPS_QUOTE_INCREASE, route = ROUTE),
+                null
+            )
+        )
+        assertTrue(routed.isHeldByFunds)
+        assertFalse(routed.requotesOnBalance)
+        walletBalances().remove(ACCOUNT_ID)
+    }
+
+    @Test
+    fun aRoutedIncreaseHidesOnlyASwapFeeBelowFiftyCentsThatTheWalletCovers() {
+        val gram = MBlockchain.ton.nativeTokenId
+        val enough = "1000000000"
+        val previous = TokenStore.tokens[gram]
+        fun fee(amount: String, priceUsd: Double, balance: String): FuturesPaymentFee? {
+            TokenStore.tokens[gram] = MToken(
+                JSONObject(
+                    mapOf(
+                        "tokenId" to gram,
+                        "symbol" to "GRAM",
+                        "name" to "Gram",
+                        "decimals" to 9,
+                        "chain" to "ton",
+                        "priceUsd" to priceUsd
+                    )
+                )
+            )
+            walletBalances()[ACCOUNT_ID] = ConcurrentHashMap(
+                mapOf(gram to BigInteger(balance), USDT.tokenId to BigInteger("50000000"))
+            )
+            val routed = quote("0.01").copy(
+                kind = PERPS_QUOTE_INCREASE,
+                route = ROUTE.copy(quote = mapOf("networkFeeByChain" to mapOf("ton" to amount))),
+                swapDeposit = MApiPerpsSwapDepositQuote(
+                    tokenId = "ton:native",
+                    symbol = "GRAM",
+                    decimals = 9,
+                    blockchain = "ton",
+                    amountIn = "25",
+                    amountOut = "50"
+                )
+            )
+            return FuturesEditPositionModel(POSITION, ACCOUNT_ID).run {
+                prefill(FuturesOrderPrefill(margin = null, leverage = 10, null, deposit = USDT))
+                userEditedInput(TokenTradeAmountInput("150"))
+                setEstimate(draft, FuturesQuoteResult(routed, null))
+                paymentFee
+            }
+        }
+        try {
+            // At $2 a coin, 0.2499 GRAM is $0.4998 and 0.25 GRAM is $0.50
+            assertEquals(null, fee("0.2499", priceUsd = 2.0, balance = enough))
+            assertEquals(false, fee("0.25", priceUsd = 2.0, balance = enough)?.isInsufficient)
+            assertEquals(true, fee("0.2499", priceUsd = 2.0, balance = "0")?.isInsufficient)
+            // The value of a coin without a price is unknown
+            assertEquals(false, fee("0.2499", priceUsd = 0.0, balance = enough)?.isInsufficient)
+        } finally {
+            previous?.let { TokenStore.tokens[gram] = it } ?: TokenStore.tokens.remove(gram)
+            walletBalances().remove(ACCOUNT_ID)
+        }
     }
 
     @Test
@@ -399,6 +594,78 @@ class FuturesAmountModelTest {
             assertEquals("0.001", model.input.text)
             assertEquals(7, model.inputDecimals)
         }
+    }
+
+    @Test
+    fun aTokenItsQuotePaysThroughARouteWithIsOneFromThenOn() {
+        val edit = FuturesEditPositionModel(POSITION, ACCOUNT_ID).apply {
+            prefill(FuturesOrderPrefill(margin = null, leverage = 10, null, deposit = DIRECT))
+            userEditedInput(TokenTradeAmountInput("150"))
+        }
+        assertFalse(edit.isPaidThroughRoute)
+        val increase = quote("0.01").copy(kind = PERPS_QUOTE_INCREASE, route = ROUTE)
+        edit.setEstimate(edit.draft, FuturesQuoteResult(increase, null))
+        assertTrue(edit.isPaidThroughRoute)
+        assertFalse(edit.isEstimating)
+        assertEquals(increase, edit.currentEstimate)
+        // The next quote of an increase through a route is counted from the price
+        assertEquals(1.0, edit.draft.depositFrom?.priceUsd)
+
+        // A smaller amount asks no provider, so a failure of its quote starts no pause
+        assertTrue(edit.isPaidBySwap)
+        edit.userEditedInput(TokenTradeAmountInput("80"))
+        assertFalse(edit.isPaidBySwap)
+        edit.userEditedInput(TokenTradeAmountInput("150"))
+
+        // The catalogue follows, whichever way the token pays by then
+        edit.setDepositAssets(listOf(DIRECT))
+        assertFalse(edit.isPaidThroughRoute)
+
+        // The catalogue of the form learns it from the quote too
+        edit.setEstimate(edit.draft, FuturesQuoteResult(increase, null))
+        assertEquals(listOf(true), edit.depositAssets.map { it.isRoute })
+    }
+
+    @Test
+    fun aRoutedQuoteOfAnAmountThatHasChangedSinceStillTellsHowTheTokenPays() {
+        val model = FuturesOpenPositionModel(ASSET, MApiPerpsSide.LONG, ACCOUNT_ID).apply {
+            selectDeposit(DIRECT)
+            userEditedInput(TokenTradeAmountInput("20"))
+        }
+        val asked = model.currentKey
+        model.userEditedInput(TokenTradeAmountInput("21"))
+        model.setEstimate(asked, FuturesQuoteResult(quote("0.01").copy(route = ROUTE), null))
+        assertTrue(model.isPaidThroughRoute)
+        assertTrue(model.isEstimating)
+
+        model.setEstimate(
+            model.currentKey,
+            FuturesQuoteResult(quote("0.01").copy(route = ROUTE), null)
+        )
+        assertFalse(model.isEstimating)
+    }
+
+    @Test
+    fun aRefusalStaysWhileTheMarginOfThePositionOnlyRounds() {
+        fun refused() = FuturesEditPositionModel(POSITION, ACCOUNT_ID).apply {
+            prefill(FuturesOrderPrefill(margin = null, leverage = 10, null, deposit = DIRECT))
+            userEditedInput(TokenTradeAmountInput("150"))
+            setEstimate(draft, FuturesQuoteResult(null, "PerpsRouteUnavailable"))
+        }
+        val rounded = POSITION.copy(collateral = "100.000001")
+        val kept = refused()
+        assertFalse(kept.refreshPosition(rounded, keepsRefusal = true))
+        assertFalse(kept.isEstimating)
+        assertEquals("PerpsRouteUnavailable", kept.currentResult?.error)
+
+        // Without a pause another quote is asked for at once
+        val cleared = refused()
+        cleared.refreshPosition(rounded)
+        assertTrue(cleared.isEstimating)
+        // Another margin is another order
+        val changed = refused()
+        assertTrue(changed.refreshPosition(POSITION.copy(collateral = "120"), keepsRefusal = true))
+        assertTrue(changed.isEstimating)
     }
 
     @Test
@@ -694,8 +961,32 @@ class FuturesAmountModelTest {
     private fun assetsCacheReadFlag() =
         PerpsStore::class.java.getDeclaredField("isAssetsCacheRead").apply { isAccessible = true }
 
+    private fun applicationContextField() =
+        ApplicationContextHolder::class.java.getDeclaredField("applicationContext")
+            .apply { isAccessible = true }
+
     companion object {
         private const val ACCOUNT_ID = "account"
+        private val USDT = MApiPerpsDepositAsset(
+            tokenId = "ton-usdt",
+            symbol = "USDT",
+            name = "Tether USD",
+            decimals = 6,
+            blockchain = "ton",
+            priceUsd = 1.0,
+            sources = listOf("route")
+        )
+        private val DIRECT = MApiPerpsDepositAsset(
+            tokenId = "ton-usdt",
+            symbol = "USDT",
+            name = "Tether USD",
+            decimals = 6,
+            blockchain = "ton",
+            priceUsd = 1.0,
+            sources = listOf("nearIntents")
+        )
+        private val ROUTE = MApiPerpsQuoteRoute("ton-usdt", "USDT", 6, "50", emptyMap())
+        private val INCREASE = FuturesQuoteResult(null, "PerpsBookUnavailable")
         private val RATES = mapOf("USD" to 1.0, "EUR" to 0.852335)
         private val ASSET = MApiPerpsListedAsset(
             id = "hyperliquid:hl:BTC",

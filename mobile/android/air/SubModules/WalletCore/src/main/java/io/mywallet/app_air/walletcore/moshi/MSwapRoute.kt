@@ -38,9 +38,11 @@ class MApiSwapRouteQuote(val raw: JSONObject, val value: Value) {
     data class Value(
         val fromAmount: BigDecimal,
         val toAmount: BigDecimal,
-        /** The least the route may deliver, each hop held to its slippage */
+        /** The least the route may deliver: the quoted output less the slippage, which its hops share */
         val toMinAmount: BigDecimal,
         val impact: Double,
+        /** A hop's venue values its output above its input, so `impact` is no loss */
+        val isRateAboveMarket: Boolean? = null,
         /** The network fees of the hops by the chain they are paid on, decimal, in its native coin */
         val networkFeeByChain: Map<String, String> = emptyMap(),
         /** The native coin the route leaves on each chain in the middle of it, decimal */
@@ -169,10 +171,13 @@ val MApiOperation.swapRoute: MApiSwapRouteOperation?
     get() {
         if (kind != OPERATION_KIND_SWAP_ROUTE) return null
         val route = decodedField("route") {
-            decodeField<MApiSwapRouteOperation.Route>(it, MApiSwapRouteOperation.Route::class.java)
+            decodeRouteField<MApiSwapRouteOperation.Route>(
+                it,
+                MApiSwapRouteOperation.Route::class.java
+            )
         } ?: return null
         val hops = decodedField("hops") {
-            decodeField<List<MApiSwapRouteOperation.Hop>>(
+            decodeRouteField<List<MApiSwapRouteOperation.Hop>>(
                 it,
                 Types.newParameterizedType(List::class.java, MApiSwapRouteOperation.Hop::class.java)
             )
@@ -180,10 +185,10 @@ val MApiOperation.swapRoute: MApiSwapRouteOperation?
         return MApiSwapRouteOperation(route, hops)
     }
 
-private val swapRouteFieldsMoshi: Moshi by lazy { Moshi.Builder().build() }
+private val routeFieldsMoshi: Moshi by lazy { Moshi.Builder().build() }
 
-private fun <T> MApiOperation.decodeField(value: Any, type: Type): T? = try {
-    swapRouteFieldsMoshi.adapter<T>(type).fromJsonValue(value)
+internal fun <T> MApiOperation.decodeRouteField(value: Any, type: Type): T? = try {
+    routeFieldsMoshi.adapter<T>(type).fromJsonValue(value)
 } catch (e: JsonDataException) {
     Logger.e(Logger.LogTag.WALLET_CORE, "Operation $id ($kind) has a malformed field: ${e.message}")
     null

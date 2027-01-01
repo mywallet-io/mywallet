@@ -5,7 +5,7 @@ import type { ActionPayloads, GlobalState } from '../../types';
 import { ApiCommonError, ApiTransactionDraftError, ApiTransactionError } from '../../../api/types';
 import { TransferState } from '../../types';
 
-import { MYWALLET_CARDS_COLLECTION, SOLANA, TONCOIN } from '../../../config';
+import { BASE, ETH, MYWALLET_CARDS_COLLECTION, SOLANA, TONCOIN } from '../../../config';
 import { callApi } from '../../../api';
 import { addActionHandler, getActions, getGlobal, setGlobal } from '../../index';
 import { INITIAL_STATE } from '../../initialState';
@@ -223,6 +223,135 @@ describe('actions/api/transfer', () => {
     });
   });
 
+  describe('the lookup of a domain in the address field', () => {
+    const DOMAIN = 'alice.eth';
+    const ETHEREUM_ADDRESS = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045';
+    const BASE_ADDRESS = '0x2211d1D0020DAEA8039E46Cf1367962070d77DA9';
+
+    async function lookUpInEthereum(updateDuringLookup?: Partial<GlobalState['currentTransfer']>) {
+      store = buildGlobal(100_000_000_000n, []);
+      store.currentTransfer = {
+        ...store.currentTransfer, state: TransferState.Initial, tokenId: ETH.tokenId, toAddress: DOMAIN,
+      };
+      jest.mocked(callApi).mockImplementationOnce(() => {
+        store = { ...store, currentTransfer: { ...store.currentTransfer, ...updateDuringLookup } };
+        return Promise.resolve({ addressName: DOMAIN, resolvedAddress: ETHEREUM_ADDRESS }) as never;
+      });
+
+      await checkTransferAddress(store, { showError }, { address: DOMAIN, chain: 'ethereum' });
+    }
+
+    it('fills the recipient of the form', async () => {
+      await lookUpInEthereum();
+
+      expect(store.currentTransfer).toMatchObject({ resolvedAddress: ETHEREUM_ADDRESS, toAddressName: DOMAIN });
+    });
+
+    it('does not replace the confirmed recipient when it ends after Confirm opens', async () => {
+      await lookUpInEthereum({ state: TransferState.Confirm, resolvedAddress: BASE_ADDRESS });
+
+      expect(store.currentTransfer.resolvedAddress).toBe(BASE_ADDRESS);
+    });
+
+    it('does not fill the recipient of another domain when it ends after the text changes', async () => {
+      await lookUpInEthereum({ toAddress: 'bob.eth' });
+
+      expect(store.currentTransfer.resolvedAddress).toBeUndefined();
+      expect(store.currentTransfer.toAddressName).toBeUndefined();
+    });
+
+    it('does not fill the recipient of another chain when it ends after the token changes', async () => {
+      await lookUpInEthereum({ tokenId: BASE.tokenId });
+
+      expect(store.currentTransfer.resolvedAddress).toBeUndefined();
+    });
+  });
+
+  describe('the checks of the form after Confirm opens', () => {
+    const CONFIRMED_ADDRESS = '0x2211d1D0020DAEA8039E46Cf1367962070d77DA9';
+    const OTHER_ADDRESS = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045';
+    const DOMAIN = 'alice.eth';
+    const CONFIRM = {
+      state: TransferState.Confirm, resolvedAddress: CONFIRMED_ADDRESS, toAddressName: DOMAIN, isLoading: false,
+    };
+    const ETH_NFT: ApiNft = { ...NFT, chain: 'ethereum' };
+
+    const CHECKS: [string, ApiNft[], () => Promise<void>][] = [
+      ['fee check', [], () => fetchTransferFee(store, { showError }, {
+        tokenId: ETH.tokenId, toAddress: DOMAIN, amount: AMOUNT, comment: '',
+      })],
+      ['NFT fee check', [ETH_NFT], () => fetchNftFee(store, { showError }, { toAddress: DOMAIN, nfts: [ETH_NFT] })],
+      ['address lookup', [], () => checkTransferAddress(store, { showError }, { address: DOMAIN, chain: 'ethereum' })],
+    ];
+
+    function openForm(nfts: ApiNft[]) {
+      store = buildGlobal(100_000_000_000n, nfts);
+      store.tokenInfo.byTokenId[ETH.tokenId] = { ...ETH, priceUsd: 0, percentChange24h: 0 };
+      store.currentTransfer = {
+        ...store.currentTransfer, state: TransferState.Initial, tokenId: ETH.tokenId, toAddress: DOMAIN,
+      };
+    }
+
+    it.each(CHECKS)('a late %s does not replace the confirmed recipient', async (_, nfts, check) => {
+      openForm(nfts);
+      jest.mocked(callApi).mockImplementationOnce(() => {
+        store = { ...store, currentTransfer: { ...store.currentTransfer, ...CONFIRM } };
+        return Promise.resolve({ addressName: 'other', resolvedAddress: OTHER_ADDRESS }) as never;
+      });
+
+      await check();
+
+      expect(store.currentTransfer).toMatchObject(CONFIRM);
+    });
+
+    it.each(CHECKS)('a %s does not start once the recipient is confirmed', async (_, nfts, check) => {
+      for (const state of [
+        TransferState.Confirm, TransferState.Password, TransferState.ConnectHardware, TransferState.ConfirmHardware,
+      ]) {
+        openForm(nfts);
+        store.currentTransfer = { ...store.currentTransfer, ...CONFIRM, state, isLoading: true };
+        const before = store.currentTransfer;
+        jest.mocked(callApi).mockClear();
+
+        await check();
+
+        expect(callApi).not.toHaveBeenCalled();
+        expect(store.currentTransfer).toEqual(before);
+      }
+    });
+
+    it.each(CHECKS)('a %s fills the form while the account list is open over it', async (_, nfts, check) => {
+      openForm(nfts);
+      jest.mocked(callApi).mockImplementationOnce(() => {
+        store = { ...store, currentTransfer: { ...store.currentTransfer, state: TransferState.SelectAccount } };
+        return Promise.resolve({ addressName: DOMAIN, resolvedAddress: OTHER_ADDRESS }) as never;
+      });
+
+      await check();
+
+      expect(store.currentTransfer).toMatchObject({ resolvedAddress: OTHER_ADDRESS, toAddressName: DOMAIN });
+      expect(store.currentTransfer.isLoading).toBeFalsy();
+    });
+  });
+
+  it('warns on Confirm about the address of another chain only while the draft says so', async () => {
+    store = buildGlobal(100_000_000_000n, []);
+    store.currentTransfer = { ...store.currentTransfer, state: TransferState.Initial };
+    const payload = { tokenId: SOLANA.tokenId, toAddress: TO_ADDRESS, amount: AMOUNT };
+
+    jest.mocked(callApi).mockResolvedValueOnce({
+      explainedFee: EXPLAINED_FEE, resolvedAddress: TO_ADDRESS, domainAddressChain: 'ethereum',
+    } as never);
+    await submitTransferInitial(store, { showError }, payload);
+    expect(store.currentTransfer).toMatchObject({ state: TransferState.Confirm, domainAddressChain: 'ethereum' });
+
+    jest.mocked(callApi).mockResolvedValueOnce({
+      explainedFee: EXPLAINED_FEE, resolvedAddress: TO_ADDRESS,
+    } as never);
+    await submitTransferInitial(store, { showError }, payload);
+    expect(store.currentTransfer.domainAddressChain).toBeUndefined();
+  });
+
   it('stays closed when the user closes the form while its check runs', async () => {
     store = buildGlobal(100_000_000_000n, []);
     store.currentTransfer = { ...store.currentTransfer, state: TransferState.Initial, startId: 1 };
@@ -418,6 +547,46 @@ describe('actions/api/transfer', () => {
 
       expect(callApi).toHaveBeenCalledTimes(calls);
       expect(store.currentTransfer).toMatchObject({ state: TransferState.Confirm, isLoading: false });
+    });
+
+    it('does not open Confirm over the account picker or let a delayed preview replace the check', async () => {
+      const resolve = mockPendingCheck();
+      const check = submit();
+      changeCurrentTransfer({ state: TransferState.SelectAccount });
+      const calls = jest.mocked(callApi).mock.calls.length;
+      await fetchNftFee(store, { showError }, payload);
+      expect(callApi).toHaveBeenCalledTimes(calls);
+
+      resolve(success);
+      await check;
+      expect(store.currentTransfer).toMatchObject({ state: TransferState.SelectAccount, isLoading: false });
+      expect(store.currentTransfer.resolvedAddress).toBeUndefined();
+      expect(showError).not.toHaveBeenCalled();
+    });
+
+    it('keeps the fee estimate when the account picker closes without switching accounts', async () => {
+      changeCurrentTransfer({ state: TransferState.SelectAccount });
+      const resolve = mockPendingCheck();
+      const check = fetchNftFee(store, { showError }, payload);
+      changeCurrentTransfer({ state: TransferState.Initial });
+      resolve(success);
+      await check;
+
+      expect(store.currentTransfer).toMatchObject({
+        state: TransferState.Initial, isLoading: false, explainedFee: EXPLAINED_FEE,
+      });
+    });
+
+    it.each(['confirmation', 'fee preview'])('only clears loading after closing during a %s', async (kind) => {
+      const resolve = mockPendingCheck();
+      const check = kind === 'confirmation' ? submit() : fetchNftFee(store, { showError }, payload);
+      await cancelTransfer(store, {}, { shouldReset: false });
+      const closed = store.currentTransfer;
+      resolve(STALE_RESULT);
+      await check;
+
+      expect(store.currentTransfer).toEqual({ ...closed, state: TransferState.None, isLoading: false });
+      expect(showError).not.toHaveBeenCalled();
     });
 
     it('does not stop a token check that replaced an NFT check', async () => {

@@ -9,12 +9,17 @@ import type {
 } from '@solana/kit';
 import {
   appendTransactionMessageInstructions,
+  bytesEqual,
   compileTransaction,
   createNoopSigner,
   createTransactionMessage,
+  decompileTransactionMessage,
   getBase58Decoder,
   getBase64Decoder,
+  getBase64Encoder,
+  getCompiledTransactionMessageDecoder,
   getSignatureFromTransaction,
+  getTransactionDecoder,
   getTransactionEncoder,
   pipe,
   setTransactionMessageFeePayerSigner,
@@ -65,9 +70,12 @@ import {
   findAssociatedToken2022Pda,
   getCreateAssociatedToken2022IdempotentInstructionAsync,
   getTransferCheckedInstruction,
+  getTransferInstructionDataDecoder,
+  TRANSFER_DISCRIMINATOR,
 } from '../../../lib/solana-program/token2022';
 import { throwIfAborted } from '../../../util/abortSignal';
 import { parseAccountId } from '../../../util/account';
+import { bigintMax } from '../../../util/bigint';
 import { explainApiTransferFee, getDieselTokenAmount, isDieselAvailable } from '../../../util/fee/transferFee';
 import { logDebugError } from '../../../util/logs';
 import { buildTokenId } from '../../../util/tokenId';
@@ -81,7 +89,7 @@ import { getTokenByAddress, getTokenById } from '../../common/tokens';
 import { handleServerError } from '../../errors';
 import { isValidAddress } from './address';
 import { fetchPrivateKeyString, getSignerFromPrivateKey } from './auth';
-import { ATA_RENT_LAMPORTS, SOLANA_PROGRAM_IDS } from './constants';
+import { ATA_RENT_LAMPORTS, DEFAULT_FEE, SOLANA_PROGRAM_IDS } from './constants';
 import { emulateTransaction } from './emulation';
 import { signWithLedger } from './hardware';
 import { getAssetProof } from './nfts';
@@ -90,6 +98,7 @@ import { getTokenBalance, getWalletBalance } from './wallet';
 
 export const FALLBACK_FEE = 5000000n;
 
+const TOKEN_ACCOUNT_SIZE = 165n;
 const MAX_BALANCE_WITH_CHECK_DIESEL = 3_000_000n; // 0.003 SOL
 
 async function checkTransactionDraftWithGasless({
@@ -242,7 +251,12 @@ export async function checkTransactionDraft(
       payload,
     }, signal);
 
-    const estimationResult = await estimateTransactionFee({ network, serializedB64Transaction, signal });
+    const estimationResult = await estimateTransactionFee({
+      network,
+      serializedB64Transaction,
+      nativeAmount: tokenAddress ? 0n : amount,
+      signal,
+    });
 
     if ('error' in estimationResult) {
       if (estimationResult.error === ApiTransactionDraftError.InsufficientBalance) {
@@ -372,6 +386,15 @@ export async function submitGasfullTransfer(
       }
     }
 
+    // A fee cap that does not cover opening the recipient's token account was quoted while that account existed. Should
+    // the recipient close it since, the transfer fails rather than pays the rent to open it again.
+    let shouldCreateRecipientAccount = true;
+    if (tokenAddress && maxFee !== undefined) {
+      const accountCost = await fetchTokenAccountCost(client, tokenAddress, toAddress);
+      if (accountCost === undefined) return { error: ApiTransactionError.FeeTooHigh };
+      shouldCreateRecipientAccount = maxFee >= accountCost + DEFAULT_FEE;
+    }
+
     let proof: ApiProviderPaymentProof | undefined;
     const buildSignedTransaction = (signer: TransactionPartialSigner) => buildTransaction(client, network, {
       type: 'real',
@@ -383,9 +406,7 @@ export async function submitGasfullTransfer(
       signer,
       destination: toAddress,
       payload,
-      // A fee cap below the rent of the recipient's token account was quoted while that account existed. Should the
-      // recipient close it since, the transfer fails rather than pays the rent to open it again.
-      shouldCreateRecipientAccount: maxFee === undefined || maxFee >= ATA_RENT_LAMPORTS,
+      shouldCreateRecipientAccount,
     });
 
     let serializedTransaction: string;
@@ -426,6 +447,79 @@ function sendSignedDaslessTransactionToRelyer(
   });
 }
 
+async function assertGaslessTransaction(
+  gaslessTransaction: string,
+  source: string,
+  {
+    toAddress, amount, tokenAddress, dieselAmount, payload,
+  }: ApiSubmitGaslessTransferOptions,
+) {
+  const { messageBytes } = getTransactionDecoder().decode(getBase64Encoder().encode(gaslessTransaction));
+  // Throws when accounts come from a lookup table, whose content the message does not show
+  const { feePayer, instructions } = decompileTransactionMessage(
+    getCompiledTransactionMessageDecoder().decode(messageBytes),
+  );
+
+  if (feePayer.address !== SOLANA_GASLESS_PAYER_ADDRESS) {
+    throw new Error('Gasless transaction is not paid by the relayer');
+  }
+
+  const [accountCreation, transfer] = await buildTokenTransferInstructions(
+    tokenAddress,
+    amount,
+    createNoopSigner(source as Address),
+    toAddress,
+    true,
+  );
+  // Compute budget instructions change only the network fee, which the relayer pays
+  const unmatched: Instruction[] = instructions
+    .filter(({ programAddress }) => !SOLANA_PROGRAM_IDS.computeBudget.includes(programAddress));
+
+  const takeInstruction = (expected: Instruction) => {
+    const index = unmatched.findIndex((instruction) => getIsSameInstruction(instruction, expected));
+    if (index === -1) return false;
+
+    unmatched.splice(index, 1);
+    return true;
+  };
+
+  // The backend leaves the creation out when the recipient's token account exists
+  takeInstruction(accountCreation);
+
+  if (
+    !takeInstruction(transfer)
+    || (payload?.type === 'comment' && !takeInstruction(getAddMemoInstruction({ memo: payload.text })))
+  ) {
+    throw new Error('Gasless transaction does not match the confirmed transfer');
+  }
+
+  const [payment, ...rest] = unmatched;
+
+  if (rest.length || (payment && !getIsGaslessPayment(payment, transfer, source, dieselAmount))) {
+    throw new Error('Gasless transaction does more than the confirmed transfer');
+  }
+}
+
+function getIsSameInstruction(a: Instruction, b: Instruction) {
+  const [accountsA, accountsB] = [a.accounts ?? [], b.accounts ?? []];
+
+  return a.programAddress === b.programAddress
+    && accountsA.length === accountsB.length
+    && accountsA.every(({ address }, index) => address === accountsB[index].address)
+    && bytesEqual(a.data ?? new Uint8Array(), b.data ?? new Uint8Array());
+}
+
+// The relayer names the payment's recipient, so only the payer, the token and the amount can be checked
+function getIsGaslessPayment(payment: Instruction, transfer: Instruction, source: string, maxAmount: bigint) {
+  const { programAddress, accounts = [], data } = payment;
+
+  if (programAddress !== transfer.programAddress || !data || data[0] !== TRANSFER_DISCRIMINATOR) return false;
+
+  return accounts[0]?.address === transfer.accounts?.[0].address
+    && accounts[2]?.address === source
+    && getTransferInstructionDataDecoder().decode(data).amount <= maxAmount;
+}
+
 export async function submitGaslessTransfer(
   options: ApiSubmitGaslessTransferOptions,
 ): Promise<ApiSubmitGaslessTransferResult | { error: string }> {
@@ -439,6 +533,9 @@ export async function submitGaslessTransfer(
     if (!gaslessTransaction) {
       return { error: ApiTransactionError.UnsuccesfulTransfer };
     }
+
+    const { address } = await fetchStoredWallet(accountId, 'solana');
+    await assertGaslessTransaction(gaslessTransaction, address, options);
 
     const signedTransaction = await signTransfer(accountId, gaslessTransaction, enclaveToken);
 
@@ -552,9 +649,12 @@ async function getDiesel({
   }
 }
 
+/** The fee is all SOL the fee payer spends besides `nativeAmount`, such as the rent of the accounts it opens */
 export async function estimateTransactionFee(options: {
   network: ApiNetwork;
   serializedB64Transaction: string;
+  /** SOL the transaction sends, which is not a part of the fee */
+  nativeAmount?: bigint;
   signal?: AbortSignal;
 }): Promise<{ fee: bigint } | { error: ApiAnyDisplayError }> {
   const emulatedTransaction = await emulateTransaction(
@@ -565,6 +665,17 @@ export async function estimateTransactionFee(options: {
 
   // eslint-disable-next-line no-null/no-null
   if (emulatedTransaction && !emulatedTransaction.err && emulatedTransaction.fee !== null) {
+    const fee = BigInt(emulatedTransaction.fee);
+    const balanceBefore = emulatedTransaction.preBalances?.[0];
+    const balanceAfter = emulatedTransaction.postBalances?.[0];
+
+    if (balanceBefore !== undefined && balanceAfter !== undefined) {
+      const spent = BigInt(balanceBefore) - BigInt(balanceAfter) - (options.nativeAmount ?? 0n);
+
+      // Rent that a closed account returns can exceed the fee
+      return { fee: bigintMax(spent, fee) };
+    }
+
     let newATACount = 0n;
 
     emulatedTransaction.postTokenBalances
@@ -577,7 +688,7 @@ export async function estimateTransactionFee(options: {
         }
       });
 
-    return { fee: BigInt(emulatedTransaction.fee) + newATACount * ATA_RENT_LAMPORTS };
+    return { fee: fee + newATACount * ATA_RENT_LAMPORTS };
   }
 
   const err = emulatedTransaction.err;
@@ -640,6 +751,32 @@ async function getTokenTransferATAs(
   return { sourceTokenWallet, destinationTokenWallet };
 }
 
+function getTokenProgram(tokenAddress: string) {
+  const token = getTokenById(buildTokenId('solana', tokenAddress));
+  return SOLANA_PROGRAM_IDS.token[token?.type === 'token_2022' ? 1 : 0] as Address;
+}
+
+/** SOL that opening the token account of `owner` takes, or `undefined` if the node does not answer */
+async function fetchTokenAccountCost(client: SolanaClient, tokenAddress: string, owner: string) {
+  const { destinationTokenWallet } = await getTokenTransferATAs(
+    tokenAddress, owner, owner, getTokenProgram(tokenAddress),
+  );
+
+  try {
+    const [rent, { value: account }] = await Promise.all([
+      client.getMinimumBalanceForRentExemption(TOKEN_ACCOUNT_SIZE).send(),
+      client.getAccountInfo(destinationTokenWallet, { encoding: 'base64' }).send(),
+    ]);
+
+    // SOL sent to the address before the account is opened counts towards the rent
+    const prefunded = account?.owner === SOLANA_PROGRAM_IDS.system[0] ? account.lamports : 0n;
+    return bigintMax(rent - prefunded, 0n);
+  } catch (err) {
+    logDebugError('solana:fetchTokenAccountCost', err);
+    return undefined;
+  }
+}
+
 type TransactionOptions<T> = {
   amount: bigint;
   tokenAddress?: string;
@@ -663,6 +800,7 @@ async function buildTokenTransferInstructions(
   const payloadInstructions: Instruction[] = [];
 
   const token = getTokenById(buildTokenId('solana', tokenAddress));
+  const tokenProgram = getTokenProgram(tokenAddress);
 
   const {
     sourceTokenWallet,
@@ -671,9 +809,7 @@ async function buildTokenTransferInstructions(
     tokenAddress,
     signer.address,
     destination,
-    token?.type === 'token_2022'
-      ? SOLANA_PROGRAM_IDS.token[1] as Address
-      : SOLANA_PROGRAM_IDS.token[0] as Address,
+    tokenProgram,
   );
 
   if (shouldCreateRecipientAccount) {
@@ -686,9 +822,7 @@ async function buildTokenTransferInstructions(
         payer: isGasless ? createNoopSigner(SOLANA_GASLESS_PAYER_ADDRESS as Address) : signer,
         mint: tokenAddress as Address,
         owner: destination as Address,
-        tokenProgram: token?.type === 'token_2022'
-          ? SOLANA_PROGRAM_IDS.token[1] as Address
-          : SOLANA_PROGRAM_IDS.token[0] as Address,
+        tokenProgram,
       }),
     );
   }

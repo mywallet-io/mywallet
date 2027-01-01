@@ -47,6 +47,10 @@ import {
 } from '../../selectors';
 import { getIsAccountSwitchCurrent, switchAccount } from './auth';
 
+// The states in which the user can still change the recipient. In the later ones the recipient is the confirmed one, and
+// no check may replace it. A closed form is here too, as its last check clears `isLoading`.
+const FORM_STATES = new Set([TransferState.None, TransferState.Initial, TransferState.SelectAccount]);
+
 type NftCheck = { accountId: string; draft: GlobalState['currentTransfer'] };
 
 // Fee previews and NFT confirmation share `isLoading`. Only the latest check may clear it.
@@ -69,7 +73,7 @@ function matchesNftRequest(
 }
 
 function isSameNftDraft(current: GlobalState['currentTransfer'], draft: GlobalState['currentTransfer']) {
-  return current.startId === draft.startId && current.state === draft.state
+  return current.startId === draft.startId
     && current.shouldEncrypt === draft.shouldEncrypt && current.tokenId === draft.tokenId
     && matchesNftRequest(current, draft);
 }
@@ -173,16 +177,17 @@ addActionHandler('submitTransferInitial', async (global, actions, payload) => {
 
   global = getGlobal();
   // The result opens Confirm, so it is for the form that asked for it alone, while that form is open
-  if (global.currentTransfer.startId !== startId || global.currentTransfer.state === TransferState.None) {
-    return;
-  }
+  if (global.currentTransfer.startId !== startId) return;
 
   if (isNftTransfer) {
-    if (selectCurrentAccountId(global) !== currentAccountId || global.currentTransfer.state !== draft.state) return;
-    if (!isSameNftDraft(global.currentTransfer, draft)) {
-      setGlobal(updateCurrentTransferLoading(global, false));
+    if (selectCurrentAccountId(global) !== currentAccountId || !isFormState(global)) return;
+    // The account picker leaves the form open for fee estimates, but must not advance to Confirm.
+    if (global.currentTransfer.state !== TransferState.Initial || !isSameNftDraft(global.currentTransfer, draft)) {
+      if (global.currentTransfer.isLoading) setGlobal(updateCurrentTransferLoading(global, false));
       return;
     }
+  } else if (global.currentTransfer.state === TransferState.None) {
+    return;
   }
 
   global = updateCurrentTransferLoading(global, false);
@@ -220,6 +225,9 @@ addActionHandler('submitTransferInitial', async (global, actions, payload) => {
 });
 
 addActionHandler('fetchTransferFee', async (global, actions, payload) => {
+  // The form delays the check, so Confirm can open first
+  if (!isFormState(global)) return;
+
   const requestId = startDraftCheck();
   global = updateCurrentTransfer(global, { isLoading: true, error: undefined });
   setGlobal(global);
@@ -242,7 +250,7 @@ addActionHandler('fetchTransferFee', async (global, actions, payload) => {
   });
 
   global = getGlobal();
-  if (requestId !== activeDraftCheckId) {
+  if (requestId !== activeDraftCheckId || !isFormState(global)) {
     return;
   }
 
@@ -300,8 +308,10 @@ addActionHandler('fetchNftFee', async (global, actions, payload) => {
   const { toAddress, nfts, comment } = payload;
   const accountId = selectCurrentAccountId(global);
   const draft = global.currentTransfer;
+  if (!isFormState(global) || draft.state === TransferState.None) return;
+
   // A debounced preview can start after submit. It must not supersede confirmation of the same draft.
-  if (!accountId || draft.state !== TransferState.Initial || !matchesNftRequest(draft, payload)
+  if (!accountId || !matchesNftRequest(draft, payload)
     || (pendingNftCheck?.accountId === accountId && isSameNftDraft(draft, pendingNftCheck.draft))) {
     return;
   }
@@ -320,8 +330,12 @@ addActionHandler('fetchNftFee', async (global, actions, payload) => {
   });
 
   global = getGlobal();
-  if (requestId !== activeDraftCheckId || selectCurrentAccountId(global) !== accountId
-    || global.currentTransfer.startId !== draft.startId || global.currentTransfer.state !== draft.state) {
+  if (requestId !== activeDraftCheckId || !isFormState(global)
+    || selectCurrentAccountId(global) !== accountId || global.currentTransfer.startId !== draft.startId) {
+    return;
+  }
+  if (global.currentTransfer.state === TransferState.None) {
+    if (global.currentTransfer.isLoading) setGlobal(updateCurrentTransferLoading(global, false));
     return;
   }
 
@@ -536,12 +550,21 @@ addActionHandler('checkTransferAddress', async (global, actions, { address, chai
     return;
   }
 
+  if (!isFormState(global)) return;
+
   const network = selectCurrentNetwork(global);
   const { startId } = global.currentTransfer;
   const result = await callApi('getAddressInfo', chain, network, address);
 
   global = getGlobal();
-  if (global.currentTransfer.startId !== startId) {
+  // The form that has moved on, to Confirm, to another chain or to another address, has another recipient. A domain may
+  // have a different address in each chain.
+  if (
+    global.currentTransfer.startId !== startId
+    || !isFormState(global)
+    || global.currentTransfer.toAddress !== address
+    || getCurrentTransferChain(global) !== chain
+  ) {
     return;
   }
 
@@ -586,6 +609,14 @@ function getTransferPayload(
 
 function getNftTransferComment(chain: ApiChain, comment?: string) {
   return getChainConfig(chain).isTransferPayloadSupported ? comment : undefined;
+}
+
+function isFormState({ currentTransfer: { state } }: GlobalState) {
+  return FORM_STATES.has(state);
+}
+
+function getCurrentTransferChain({ currentTransfer: { nfts, tokenId } }: GlobalState) {
+  return nfts?.length ? nfts[0].chain : getChainByTokenId(tokenId);
 }
 
 /** For cases when the user switches the token before the API result arrives */

@@ -5,23 +5,26 @@ import React, {
 import { getGlobal, withGlobal } from '../../global';
 
 import type { YearRecapEntry } from '../../global/types';
+import type { StoryRehearsal } from '../common/stories/useStoryWindow';
 import type { GlassFonts } from './glass/typesetter';
+import type { RecapStudio } from './helpers/studio';
 
 import buildClassName from '../../util/buildClassName';
 import { getCanShareFiles } from '../../util/share';
 import useStoryPlayer from '../common/stories/useStoryPlayer';
-import { ArtworkTurn } from './helpers/artworkTurn';
 import { PICTURE_TYPE } from './helpers/drawRecapPicture';
 import { buildRecapPages } from './helpers/pages';
-import { RecapStudio } from './helpers/studio';
 
 import useFlag from '../../hooks/useFlag';
+import useForceUpdate from '../../hooks/useForceUpdate';
 import useIsMotionDisabled from '../../hooks/useIsMotionDisabled';
 import useLang from '../../hooks/useLang';
 import useLastCallback from '../../hooks/useLastCallback';
+import useSyncEffect from '../../hooks/useSyncEffect';
 import useUniqueId from '../../hooks/useUniqueId';
 
 import StoryFrame from '../common/stories/StoryFrame';
+import { getIsAnyModalOpen } from '../ui/Modal';
 import RecapScene from './RecapScene';
 import ShareModal from './ShareModal';
 
@@ -31,8 +34,16 @@ interface OwnProps {
   isOpen: boolean;
   entry: YearRecapEntry;
   fonts: GlassFonts;
+  /** Draws the pages with these fonts */
+  studio: RecapStudio;
   /** The banner that opens the stories, which they grow out of and go back into */
   sourceRef: ElementRef<HTMLElement>;
+  /** The banner as it was before it showed that the stories are opening */
+  sourceCopy?: HTMLElement;
+  /** The stories get ready before the user opens them */
+  rehearsal?: StoryRehearsal;
+  /** The stories are on the screen, for which their window may have waited unseen */
+  onShow: NoneToVoidFunction;
   onClose: NoneToVoidFunction;
 }
 
@@ -49,12 +60,15 @@ const SHARE_DELAY = 400;
 
 /** The wallet's year page by page, and a window to share its pictures from */
 function YearRecapStories({
-  isOpen, entry, fonts, sourceRef, animationLevel, isSensitiveDataHidden, onClose,
+  isOpen, entry, fonts, studio, sourceRef, sourceCopy, rehearsal, animationLevel, isSensitiveDataHidden, onShow,
+  onClose,
 }: OwnProps & StateProps) {
   const lang = useLang();
   const idPrefix = useUniqueId('year-recap-');
   const isMotionDisabled = useIsMotionDisabled(animationLevel);
   const [isShareOpen, openShare, closeShare] = useFlag();
+  // The button to share needs the same device as the pages
+  const updateAfterDeviceChange = useForceUpdate();
 
   // They can close under the open window, which would then open with them the next time
   useEffect(() => {
@@ -62,9 +76,8 @@ function YearRecapStories({
   }, [closeShare, isOpen]);
 
   const pages = useMemo(() => {
-    return buildRecapPages(entry, getGlobal().tokenInfo.byTokenId, lang, isSensitiveDataHidden);
+    return buildRecapPages(entry, () => getGlobal().tokenInfo.byTokenId, lang, isSensitiveDataHidden);
   }, [entry, lang, isSensitiveDataHidden]);
-  const turn = useMemo(() => new ArtworkTurn(), []);
   const pageOpenedAtRef = useRef(0);
 
   const handlePageChange = useLastCallback(() => {
@@ -78,23 +91,25 @@ function YearRecapStories({
     isPaused: isShareOpen,
     copyState: undefined,
     sourceRef,
+    sourceCopy,
+    painter: studio.canHoldUpPage ? studio : undefined,
+    rehearsal,
     onPageChange: handlePageChange,
-    onPageDrag: (offset, time) => turn.drag(offset, time),
-    onPageDragEnd: (time) => turn.release(time),
     onClose,
   });
   const {
-    shouldRender, index, pageKey, isPaused, hasStartedOver, cardRef, showPreviousPage, showNextPage,
+    shouldRender, isShown, isReady, index, pageKey, isPaused, hasStartedOver, cardRef, showPreviousPage, showNextPage,
   } = player;
   const isLastPage = index === pages.length - 1;
+  // The pictures are drawn with the same device that the pages need
+  const canShare = studio.canDraw && getCanShareFiles(PICTURE_TYPE);
   const resultsId = `${idPrefix}results`;
   const captionId = `${idPrefix}caption`;
 
-  // What the pages are drawn with takes much memory, so it goes once the stories have closed
-  const studio = useMemo(() => (
-    shouldRender ? new RecapStudio(fonts, Boolean(lang.isRtl)) : undefined
-  ), [fonts, lang.isRtl, shouldRender]);
-  useEffect(() => () => studio?.destroy(), [studio]);
+  // Its title takes longer than a frame to draw, so that is done before the window starts to fly
+  useSyncEffect(() => {
+    if (isOpen || rehearsal) studio.getArtwork(pages[0].createArtwork).catch(() => undefined);
+  }, [isOpen, pages, rehearsal, studio]);
 
   const fontStyle = `font-family: ${fonts.title.family}`;
 
@@ -108,10 +123,16 @@ function YearRecapStories({
     if (e.repeat) e.preventDefault();
   });
 
+  useEffect(() => {
+    if (isOpen && isReady) onShow();
+  }, [isOpen, isReady, onShow]);
+
   // A button that goes with its page leaves the focus outside the dialog
   useEffect(() => {
-    if (isOpen && document.activeElement === document.body) cardRef.current?.focus();
-  }, [cardRef, index, isOpen]);
+    if (!isOpen || !isReady || document.activeElement !== document.body || getIsAnyModalOpen()) return;
+
+    cardRef.current?.focus();
+  }, [canShare, cardRef, index, isOpen, isReady]);
 
   function renderCopy(pageIndex: number, _: undefined, isShown: boolean) {
     const { caption } = pages[pageIndex];
@@ -125,9 +146,6 @@ function YearRecapStories({
 
   // The button on the right stays the same one as its page changes, so it keeps the focus
   function renderControls() {
-    // The pictures are drawn with the same device that the pages need
-    const canShare = studio?.canDraw && getCanShareFiles(PICTURE_TYPE);
-
     return (
       <div className={styles.controls} style={fontStyle}>
         {index > 0 && (
@@ -163,7 +181,7 @@ function YearRecapStories({
     );
   }
 
-  if (!shouldRender || !studio) return undefined;
+  if (!shouldRender) return undefined;
 
   return (
     <>
@@ -178,13 +196,15 @@ function YearRecapStories({
           pages={pages}
           index={index}
           pageKey={pageKey}
+          isShown={isShown}
           isPaused={isPaused}
           isMotionDisabled={isMotionDisabled}
-          turn={turn}
           noFade={hasStartedOver}
           cardRef={cardRef}
           labelId={resultsId}
           style={fontStyle}
+          getIsAtRest={rehearsal?.getIsAtRest}
+          onDeviceChange={updateAfterDeviceChange}
         />
       </StoryFrame>
       <ShareModal

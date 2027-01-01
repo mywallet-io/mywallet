@@ -5,9 +5,13 @@ import { removeExtraClass, toggleExtraClass } from '../../lib/teact/teact-dom';
 import { getActions, withGlobal } from '../../global';
 
 import type { ApiSite, ApiSiteCategory } from '../../api/types';
+import type { AnimationLevel } from '../../global/types';
 
 import { ANIMATED_STICKER_BIG_SIZE_PX, IS_TELEGRAM_APP } from '../../config';
-import { selectCurrentAccountState } from '../../global/selectors';
+import { requestMutation } from '../../lib/fasterdom/fasterdom';
+import {
+  selectCurrentAccountId, selectCurrentAccountState, selectIsYearRecapNeeded, selectYearRecap,
+} from '../../global/selectors';
 import buildClassName from '../../util/buildClassName';
 import captureEscKeyListener from '../../util/captureEscKeyListener';
 import getTestId from '../../util/getTestId';
@@ -18,6 +22,7 @@ import { IS_TOUCH_ENV } from '../../util/windowEnvironment';
 import { SEC } from '../../api/constants';
 import { ANIMATED_STICKERS_PATHS } from '../ui/helpers/animatedAssets';
 import { processSites } from './helpers/utils';
+import { YEAR_RECAP_PICTURES } from './helpers/yearRecapPictures';
 
 import useAutoScroll from '../../hooks/useAutoScroll';
 import { useDeviceScreen } from '../../hooks/useDeviceScreen';
@@ -29,6 +34,7 @@ import useLastCallback from '../../hooks/useLastCallback';
 import useModalTransitionKeys from '../../hooks/useModalTransitionKeys';
 import usePrevious2 from '../../hooks/usePrevious2';
 import { useStateRef } from '../../hooks/useStateRef';
+import useYearRecapStories from '../yearRecap/hooks/useYearRecapStories';
 
 import AnimatedIconWithPreview from '../ui/AnimatedIconWithPreview';
 import Spinner from '../ui/Spinner';
@@ -37,6 +43,7 @@ import Category from './Category';
 import DappFeed from './DappFeed';
 import SiteFeatured from './SiteFeatured';
 import SiteList from './SiteList';
+import YearRecapCard from './YearRecapCard';
 
 import styles from './Explore.module.scss';
 
@@ -45,10 +52,14 @@ interface OwnProps {
 }
 
 interface StateProps {
+  accountId?: string;
+  yearRecapYear?: number;
+  isYearRecapNeeded: boolean;
   categories?: ApiSiteCategory[];
   sites?: ApiSite[];
   featuredTitle?: string;
   currentSiteCategoryId?: number;
+  animationLevel: AnimationLevel;
 }
 
 const enum SLIDES {
@@ -60,14 +71,19 @@ const SLIDE_DURATION = 4 * SEC;
 
 function Explore({
   isActive,
+  accountId,
+  yearRecapYear,
+  isYearRecapNeeded,
   categories,
   sites: originalSites,
   featuredTitle,
   currentSiteCategoryId,
+  animationLevel,
 }: OwnProps & StateProps) {
   const {
     loadExploreSites,
     getDapps,
+    loadYearRecap,
     openSiteCategory,
     closeSiteCategory,
     switchToWallet,
@@ -75,6 +91,7 @@ function Explore({
 
   const transitionRef = useRef<HTMLDivElement>();
   const featuredContainerRef = useRef<HTMLDivElement>();
+  const yearRecapCardRef = useRef<HTMLDivElement>();
 
   const lang = useLang();
   const { isLandscape, isPortrait } = useDeviceScreen();
@@ -112,6 +129,17 @@ function Explore({
   );
 
   const { featuredSites, allSites } = useMemo(() => processSites(originalSites), [originalSites]);
+  const yearRecapPictureUrl = yearRecapYear ? YEAR_RECAP_PICTURES[yearRecapYear] : undefined;
+  const featuredCount = featuredSites.length + (yearRecapPictureUrl ? 1 : 0);
+
+  const {
+    isOpening: isYearRecapOpening,
+    isLongOpening: isYearRecapLongOpening,
+    isOpen: isYearRecapOpen,
+    prepareStories: prepareYearRecap,
+    openStories: openYearRecap,
+    renderStories,
+  } = useYearRecapStories(accountId, animationLevel, yearRecapCardRef);
 
   useEffect(() => {
     if (!IS_TOUCH_ENV || !originalSites?.length) {
@@ -132,16 +160,21 @@ function Explore({
     });
   }, [disableSwipeToClose, enableSwipeToClose, originalSites?.length, prevSiteCategoryIdRef]);
 
+  const isYearRecapShown = isActive && Boolean(yearRecapPictureUrl);
+  useEffect(() => (
+    isYearRecapShown ? prepareYearRecap() : undefined
+  ), [accountId, isYearRecapShown, prepareYearRecap]);
+
   useAutoScroll({
     containerRef: featuredContainerRef,
     itemSelector: `.${styles.featuredItem}`,
     interval: SLIDE_DURATION,
-    isDisabled: !isActive || featuredSites.length <= 1,
+    isDisabled: !isActive || isYearRecapOpening || isYearRecapOpen || featuredCount <= 1,
   });
 
   useDragScroll({
     containerRef: featuredContainerRef,
-    isDisabled: !isActive || IS_TOUCH_ENV || featuredSites.length <= 1,
+    isDisabled: !isActive || IS_TOUCH_ENV || featuredCount <= 1,
   });
 
   const filteredCategories = useMemo(() => {
@@ -155,6 +188,19 @@ function Explore({
     loadExploreSites({ isLandscape });
   }, [isActive, isLandscape, lang.code]);
 
+  useEffect(() => {
+    if (isActive && accountId && isYearRecapNeeded) loadYearRecap({ accountId });
+  }, [isActive, accountId, isYearRecapNeeded]);
+
+  const handleYearRecapClick = useLastCallback(() => {
+    // Stops a scroll that is still running, so that the stories close into the card where they opened from it
+    requestMutation(() => {
+      if (featuredContainerRef.current) featuredContainerRef.current.scrollLeft = 0;
+    });
+
+    void openYearRecap();
+  });
+
   function renderFeatured() {
     return (
       <div className={styles.featuredSection}>
@@ -162,6 +208,18 @@ function Explore({
           {lang(featuredTitle || 'Trending')}
         </h2>
         <div className={buildClassName(styles.featuredList, 'no-swipe')} ref={featuredContainerRef}>
+          {yearRecapPictureUrl && (
+            <YearRecapCard
+              key="year-recap"
+              ref={yearRecapCardRef}
+              year={yearRecapYear!}
+              pictureUrl={yearRecapPictureUrl}
+              isOpening={isYearRecapOpening}
+              isLongOpening={isYearRecapLongOpening}
+              className={styles.featuredItem}
+              onClick={handleYearRecapClick}
+            />
+          )}
           {featuredSites.map((site) => (
             <SiteFeatured key={`${site.url}-${site.name}`} site={site} className={styles.featuredItem} />
           ))}
@@ -183,7 +241,7 @@ function Explore({
               {IS_TELEGRAM_APP && isPortrait && <h1 className={styles.title}>{lang('Explore')}</h1>}
               <DappFeed />
 
-              {Boolean(featuredSites.length) && renderFeatured()}
+              {featuredCount > 0 && renderFeatured()}
 
               {Boolean(filteredCategories?.length) && (
                 <>
@@ -223,7 +281,7 @@ function Explore({
     );
   }
 
-  if (originalSites.length === 0) {
+  if (originalSites.length === 0 && !yearRecapPictureUrl) {
     return (
       <div className={styles.emptyList}>
         <AnimatedIconWithPreview
@@ -241,26 +299,34 @@ function Explore({
   }
 
   return (
-    <Transition
-      ref={transitionRef}
-      name={resolveSlideTransitionName()}
-      activeKey={renderingKey ? SLIDES.category : SLIDES.main}
-      withSwipeControl
-      className={styles.rootSlide}
-    >
-      {renderContent}
-    </Transition>
+    <>
+      <Transition
+        ref={transitionRef}
+        name={resolveSlideTransitionName()}
+        activeKey={renderingKey ? SLIDES.category : SLIDES.main}
+        withSwipeControl
+        className={styles.rootSlide}
+      >
+        {renderContent}
+      </Transition>
+      {renderStories()}
+    </>
   );
 }
 
 export default memo(withGlobal<OwnProps>((global): StateProps => {
+  const accountId = selectCurrentAccountId(global);
   const { currentSiteCategoryId } = selectCurrentAccountState(global) || {};
   const { categories, sites, featuredTitle } = global.exploreData || {};
 
   return {
+    accountId,
+    yearRecapYear: accountId ? selectYearRecap(global, accountId)?.recap.year : undefined,
+    isYearRecapNeeded: Boolean(accountId) && selectIsYearRecapNeeded(global, accountId),
     sites,
     categories,
     featuredTitle,
     currentSiteCategoryId,
+    animationLevel: global.settings.animationLevel,
   };
 })(Explore));

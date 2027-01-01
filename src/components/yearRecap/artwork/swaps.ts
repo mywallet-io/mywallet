@@ -16,10 +16,12 @@ import {
   COIN_FACE, createArrow, createCoin, createStar,
 } from '../glass/plates';
 import { createPose } from '../glass/pose';
+import { giveWay, mapInSlices } from '../glass/slices';
 import { createHeap } from '../glass/snowbank';
 import { createStarSnow } from '../glass/snowcap';
 import { SURFACES, TINTS } from '../glass/surfaces';
-import { addTurned } from '../glass/turntable';
+import { createTurnPose } from '../glass/turntable';
+import { inWorkshop } from '../glass/workshop';
 
 interface SwapToken {
   /** Stand for the token until its logo has loaded */
@@ -82,7 +84,7 @@ const LAVENDER: GlassTint = { light: [0.80, 0.82, 1], dark: [0.45, 0.42, 0.98], 
 const RING_PLACE: Vec3 = [0, 42, 0];
 const RING_YAW = -16;
 const RING_PITCH = 8;
-/** What the ring turns on as the user turns it */
+/** What the ring turns on */
 const GROUND = createPose(RING_PLACE, { pitch: RING_PITCH });
 /** Where the first of two and of three tokens is at `REST_TIME`, which they sway around from then on, in radians */
 const REST_ANGLES = [2.25, 1.45];
@@ -109,31 +111,37 @@ const TAIL_SHARE = 0.55;
 const TAIL_ROOM = 13;
 const HEAD_ROOM = 13;
 
+const makeParts = inWorkshop('swaps', async (placeCount: number, arrowStart: number, arrowEnd: number) => ({
+  heaps: await mapInSlices(HEAPS.slice(0, placeCount), createHeap),
+  coin: createCoin(),
+  star: createStar(),
+  starSnow: createStarSnow(STAR_SNOW),
+  arrow: createArrow({
+    radius: ARROW_DISTANCE, start: arrowStart, end: arrowEnd, ...ARROW_SHAPE,
+  }),
+}));
+
 /** The tokens swapped most often changing places along the arrows between them, over the number of swaps */
-export function createSwapsArtwork(typesetter: GlassTypesetter, {
+export async function createSwapsArtwork(typesetter: GlassTypesetter, {
   title, count, format, tokens,
-}: SwapsOptions): GlassArtwork {
+}: SwapsOptions): Promise<GlassArtwork> {
   const placeCount = Math.max(LEAST_PLACE_COUNT, tokens.length);
   const { radius, distance } = TOKEN_SIZES[placeCount - LEAST_PLACE_COUNT];
   const restAngle = REST_ANGLES[placeCount - LEAST_PLACE_COUNT];
-  const heaps = HEAPS.slice(0, placeCount).map(createHeap);
-  const coin = createCoin();
-  // Takes the place of a missing token
-  const star = createStar();
-  const starSnow = createStarSnow(STAR_SNOW);
-
   const halfWay = Math.PI / placeCount;
   const tail = halfWay - getRimAngle(radius + TAIL_ROOM, distance);
   const tip = getRimAngle(radius + HEAD_ROOM, distance) - halfWay;
-  const arrow = createArrow({
-    radius: ARROW_DISTANCE, start: tail, end: tip, ...ARROW_SHAPE,
-  });
+  // The star takes the place of a missing token
+  const {
+    heaps, coin, star, starSnow, arrow,
+  } = await makeParts(placeCount, tail, tip);
   const arrowFade = {
     start: getRingPoint(tail, ARROW_DISTANCE),
     end: getRingPoint(mix(tail, tip, TAIL_SHARE), ARROW_DISTANCE),
     opacity: TAIL_OPACITY,
   };
 
+  await giveWay();
   const number = new GlassCounter(typesetter, {
     title, value: count, format: (value) => format(Math.round(value)),
   });
@@ -176,9 +184,8 @@ export function createSwapsArtwork(typesetter: GlassTypesetter, {
       });
     }
     for (let index = 0; index < placeCount; index++) {
-      const sway = moment.sway(4.4, index / 3);
       addToken(frame, index, createPose(ring.transform([...getRingPoint(lead - step * index, distance), 0]), {
-        yaw: 6 * sway - 12 + TOKEN_TURN * exchange, pitch: 10, roll: 5 * sway, scale: radius * ring.scale,
+        yaw: 6 * moment.sway(4.4, index / 3) - 12 + TOKEN_TURN * exchange, pitch: 10, scale: radius * ring.scale,
       }));
     }
   }
@@ -230,7 +237,7 @@ export function createSwapsArtwork(typesetter: GlassTypesetter, {
       addBackdrop(frame, moment, board.screen);
       const scene = new GlassFrame();
       addRing(scene, moment);
-      addTurned(frame, scene, moment.turn, GROUND);
+      frame.addScene(scene, createTurnPose(GROUND, moment.turn));
       // Under the number, so that no flake covers it
       addSnowfall(frame, moment, board.screen);
       number.addTo(frame, moment, board);

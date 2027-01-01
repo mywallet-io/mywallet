@@ -19,6 +19,8 @@ import type {
   ApiSwapEstimateRequest,
   ApiSwapEstimateRequestErrors,
   ApiSwapEstimateResponse,
+  ApiSwapEstimateStartRequest,
+  ApiSwapEstimateStartResponse,
   ApiSwapExecuteTransactionResult,
   ApiSwapHistoryItem,
   ApiSwapRoundTrip,
@@ -28,7 +30,7 @@ import type {
   OnApiUpdate,
 } from '../types';
 import type { ChainSdk } from '../types/chains';
-import { EvmSmartAccountError } from '../types';
+import { ApiCommonError, ApiSwapError, EvmSmartAccountError } from '../types';
 import { SWAP_ROUTERS_UNAVAILABLE_ERROR } from '../types/swap';
 
 import { SWAP_API_VERSION } from '../../config';
@@ -42,13 +44,16 @@ import { omit, unique } from '../../util/iteratees';
 import { logDebugError } from '../../util/logs';
 import { withTimeout } from '../../util/schedulers';
 import { getRelayableCexDepositHash } from '../../util/swap/cexDepositFee';
+import { getShownRoute } from '../../util/swap/route';
 import { parseTokenId } from '../../util/tokenId';
 import { getChainByTokenId } from '../../util/tokens';
 import withCacheAsync from '../../util/withCacheAsync';
 import chains from '../chains';
+import { isSameUtxoAddress } from '../chains/utxo/address';
 import { fetchStoredAccount, fetchStoredWallet } from '../common/accounts';
 import {
   getSwapRowBackendId,
+  preserveActivityStatusProgress,
   projectSwapActivities,
   uniqueSwapRows,
   writePerpsDeposit,
@@ -61,6 +66,7 @@ import {
   getSwapHistoryAddressByChain,
   getSwapItemTokenId,
   patchSwapItem,
+  PRICE_MOVED_BUILD_ERROR,
   swapGetHistoryItem,
   swapItemToActivity,
 } from '../common/swap';
@@ -72,7 +78,7 @@ import {
 import { traceSwapQuote } from '../common/swapQuoteTrace';
 import { getTokenById } from '../common/tokens';
 import { FIRST_TRANSACTIONS_LIMIT } from '../constants';
-import { ApiServerError } from '../errors';
+import { ApiServerError, isFetchNetworkError } from '../errors';
 import { callHook } from '../hooks';
 import { fetchPastActivities } from './activities';
 import { isSameTokenAddress } from './activityAddress';
@@ -82,6 +88,9 @@ import { getWalletCardEffects } from './polling';
 import { checkTransactionDraft } from './transfer';
 
 export { resolveSwapDefaults } from '../common/swapDefaults';
+
+/** What a swap row says of the route its swap is a hop of */
+export type SwapRouteFields = Pick<ApiSwapHistoryItem, 'route' | 'routeSwapId'>;
 
 let onUpdate: OnApiUpdate;
 
@@ -112,10 +121,26 @@ export async function swapBuildTransfer(
   const { version } = await fetchStoredWallet(accountId, 'ton');
   request.walletVersion = version;
 
-  const buildResponse = await swapBuild(authToken, {
+  const buildRequest = {
     ...prepareSwapBuildRequest(accountId, request),
     ...(routeHop && { operation: routeHop }),
-  });
+  };
+  let buildResponse: ApiSwapBuildTransactionResponse;
+  try {
+    buildResponse = await swapBuild(authToken, buildRequest);
+  } catch (err) {
+    // A route needs the original failure to decide whether to reuse the attempt or get a new quote
+    if (routeHop) throw err;
+
+    if (err instanceof ApiServerError && err.statusCode === 400 && PRICE_MOVED_BUILD_ERROR.test(err.message)) {
+      return { error: ApiSwapError.SlippageError };
+    }
+    if (isFetchNetworkError(err)
+      || (err instanceof DOMException && (err.name === 'NetworkError' || err.name === 'TimeoutError'))) {
+      return { error: ApiCommonError.ServerError };
+    }
+    throw err;
+  }
 
   if (buildResponse.route !== 'dex' || !buildResponse.chain) {
     throw new Error('Unexpected non-DEX response for swapBuildTransfer');
@@ -165,6 +190,7 @@ export async function swapSubmit(
     from,
     to,
     kind: 'swap',
+    ...(historyItem.routeSwapId && { shouldHide: true }),
     extra: {
       reconciliation: {
         operationId: `swap:${swapId}`,
@@ -286,7 +312,7 @@ export async function fetchCardSwapRoundTrips(accountId: string): Promise<ApiSwa
 
 function isRoundTripSwap(swap: ApiSwapActivity, addressByChain: ReturnType<typeof getSwapHistoryAddressByChain>) {
   if (swap.status !== 'completed' || !getIsBackendSwapId(swap.id) || swap.isCanceled || swap.isReplaced
-    || swap.perpsDeposit || swap.isScam || (swap.lifi && swap.lifi.outcome !== 'completed')
+    || getShownRoute(swap) || swap.perpsDeposit || swap.isScam || (swap.lifi && swap.lifi.outcome !== 'completed')
     || (swap.layerzero && swap.layerzero.status !== 'SUCCEEDED')
     || !Number.isSafeInteger(swap.timestamp) || swap.from === swap.to
     || typeof swap.from !== 'string' || typeof swap.to !== 'string'
@@ -402,18 +428,33 @@ export async function fetchSwaps(
     uniqueSwapRows([...swapRows, ...existingActivities.filter(isSwapRow)]),
     { fromTime: 0, toTime: Infinity },
   );
+  // A swap of a route is followed from its local row on, which the backend's own row replaces. The local row knows of a
+  // failure to send the swap before the backend does.
+  const localIdBySwapId = new Map(swapRows.map((swap) => [swap.id, buildLocalTxId(getSwapRowBackendId(swap))]));
+  const replacedIds = Object.fromEntries([...localIdBySwapId]
+    .flatMap(([id, localId]) => (existingById.has(localId) ? [[localId, id]] : [])));
+  // The actions a route hid show again with the swap that failed in part, once the route no longer stands for it
+  const releasedOperationIds = new Set(projected.flatMap(({ id, extra }) => (
+    refreshedIds.has(id) && extra?.reconciliation?.reason === 'ton-partial-failure-deaggregated'
+      ? [extra.reconciliation.operationId]
+      : []
+  )));
   const upsert = projected.filter((activity) => {
+    const existing = existingById.get(activity.id);
     if (refreshedIds.has(activity.id)) return true;
-    if (activity === existingById.get(activity.id)) return false;
+    if (activity === existing) return false;
     if (activity.extra?.perpsDeposit) return true;
+    if (!activity.shouldHide && releasedOperationIds.has(existing?.extra?.reconciliation?.operationId)) return true;
     return activity.shouldHide === true
       && refreshedOperationIds.has(activity.extra?.reconciliation?.operationId ?? '');
-  });
+  }).map((activity) => (
+    preserveActivityStatusProgress(existingById.get(localIdBySwapId.get(activity.id) ?? ''), activity)
+  ));
 
   return {
     nonExistentIds,
     swaps: upsert.filter((activity): activity is ApiSwapActivity => activity.kind === 'swap'),
-    patch: { accountId, upsert, removeIds: [] as string[], replacedIds: {} as Record<string, string> },
+    patch: { accountId, upsert, removeIds: Object.keys(replacedIds), replacedIds },
   };
 }
 
@@ -444,6 +485,20 @@ function refreshBalanceDepositTransfers(activities: ApiActivity[]) {
     );
     return status ? writePerpsDeposit(activity, { ...deposit, status }) : activity;
   }));
+}
+
+/** Tells the backend that the user opened the swap form. A failure is no answer, as older backends lack the endpoint. */
+export async function startSwapEstimate(
+  { from, to }: ApiSwapEstimateStartRequest,
+): Promise<ApiSwapEstimateStartResponse> {
+  try {
+    return await callBackendPost<ApiSwapEstimateStartResponse>(
+      '/swap/estimate/start',
+      from && to ? normalizeSwapAssetSelection({ from, to }) : { from, to },
+    );
+  } catch {
+    return {};
+  }
 }
 
 export async function swapEstimate(
@@ -660,6 +715,8 @@ export async function swapCexCreateTransaction(
   request: ApiSwapCexBuildRequest,
   /** The hop of a swap route this swap takes, which the backend claims before it answers */
   routeHop?: ApiSwapRouteHopClaim,
+  /** What the history row of the swap says of the route, which the backend may answer the build without */
+  buildRouteFields?: (swapId: string) => SwapRouteFields,
 ): Promise<{
     swap: ApiSwapHistoryItem;
     activity: ApiSwapActivity;
@@ -681,7 +738,15 @@ export async function swapCexCreateTransaction(
     throw new Error('Unexpected non-CEX response for swapCexCreateTransaction');
   }
 
-  const swap = convertSwapItemToTrusted(buildResponse.swap);
+  // A route compares the order with its hop itself, so that it can report the hop as not sent
+  if (!routeHop && !isCexOrderOfRequest(buildResponse.swap, request)) {
+    throw new Error('The exchange order does not match the request');
+  }
+
+  const swap = {
+    ...buildRouteFields?.(buildResponse.swap.id),
+    ...convertSwapItemToTrusted(buildResponse.swap),
+  };
   createdCexSwaps.set(`${accountId}:${swap.id}`, swap);
   if (createdCexSwaps.size > MAX_CREATED_CEX_SWAPS) {
     createdCexSwaps.delete(createdCexSwaps.keys().next().value!);
@@ -699,6 +764,33 @@ export async function swapCexCreateTransaction(
   void callHook('onSwapCreated', accountId, swap.timestamp - 1);
 
   return { swap, activity };
+}
+
+function isCexOrderOfRequest(swap: ApiSwapHistoryItem, request: ApiSwapCexBuildRequest) {
+  const isSameAsset = (asset: string, tokenId: string) => (
+    getSwapItemTokenId(asset, getChainByTokenId(tokenId)) === tokenId
+  );
+  // The backend rounds the amount to 18 decimals, while some coins have more
+  const maxFromAmount = Big(request.fromAmount).round(18, Big.roundUp);
+
+  return isSameAsset(swap.from, request.from)
+    && isSameAsset(swap.to, request.to)
+    && Big(swap.fromAmount).lte(maxFromAmount)
+    && isSamePayoutAddress(request.to, swap.cex?.payoutAddress, request.toAddress);
+}
+
+/** An exchange may spell the address in another letter case or, for Bitcoin Cash, in another format */
+function isSamePayoutAddress(tokenId: string, left: string | undefined, right: string) {
+  return left !== undefined && (
+    isSameTokenAddress(tokenId, left, right)
+    || (isCaseInsensitiveAddress(left) && isCaseInsensitiveAddress(right) && left.toLowerCase() === right.toLowerCase())
+    || (getChainByTokenId(tokenId) === 'bitcoincash' && isSameUtxoAddress('bitcoincash', 'mainnet', left, right))
+  );
+}
+
+/** Hex and Bech32 addresses mean the same in either letter case, while Base58 ones mix the cases and differ by them */
+function isCaseInsensitiveAddress(address: string) {
+  return /^0x/i.test(address) || address === address.toLowerCase() || address === address.toUpperCase();
 }
 
 export async function swapCexSubmit(
@@ -1006,8 +1098,13 @@ function getGaslessCexDepositError(
   return undefined;
 }
 
+/** Closes an exchange order the app will not pay, so that it is not shown as under way */
+export function swapCexFailUnpaid(accountId: string, enclaveToken: string, swapId: string, reason: string) {
+  return patchSwapSubmitError({ accountId, enclaveToken }, swapId, reason);
+}
+
 async function patchSwapSubmitError(
-  transferOptions: ApiSubmitGasfullTransferOptions,
+  transferOptions: Pick<ApiSubmitGasfullTransferOptions, 'accountId' | 'enclaveToken'>,
   swapId: string,
   error: string | undefined,
 ) {

@@ -5,6 +5,7 @@ import { ContentTab } from '../types';
 
 import { MYWALLET_CARDS_COLLECTION, TONCOIN } from '../../config';
 import { parseAccountId } from '../../util/account';
+import { getOrderedAccountChains } from '../../util/chain';
 import { isKeyCountGreater } from '../../util/isEmptyObject';
 import isViewAccount, { getIsViewAccountDisabled } from '../../util/isViewAccount';
 import memoize from '../../util/memoize';
@@ -135,6 +136,19 @@ export function selectIsContentListOpen(global: GlobalState): boolean {
   const tab = selectShownContentTab(global);
 
   return tab === ContentTab.Assets || tab === ContentTab.Activity || tab === ContentTab.Nft;
+}
+
+/**
+ * The wallet's overview shows, with no list of assets, activity or collectibles, no collection and no selection of
+ * collectibles over it in portrait or in its place in landscape
+ */
+export function selectIsWalletOverviewShown(global: GlobalState) {
+  const { activeContentTab, nfts } = selectCurrentAccountState(global) ?? {};
+
+  // A newly created wallet has no tab yet
+  return (activeContentTab === undefined || activeContentTab === ContentTab.Overview)
+    && !nfts?.currentCollection
+    && !nfts?.selectedNfts?.length;
 }
 
 /** The wallet tab shown in portrait */
@@ -341,6 +355,14 @@ export function selectIsMultisigAccount(global: GlobalState, accountId: string) 
 export function selectIsMultisigWallet(global: GlobalState, accountId: string, chain: ApiChain) {
   const account = selectAccount(global, accountId);
   return Boolean(account?.byChain[chain]?.isMultisig);
+}
+
+/** The chain to warn about another key on. The multisig warning takes precedence over it. */
+export function selectOtherKeyWarningChain(global: GlobalState, accountId: string) {
+  if (selectIsMultisigAccount(global, accountId)) return undefined;
+
+  const byChain = selectAccount(global, accountId)?.byChain ?? {};
+  return getOrderedAccountChains(byChain).find((chain) => byChain[chain]?.canOthersSpend);
 }
 
 export function selectHasSession(global: GlobalState) {

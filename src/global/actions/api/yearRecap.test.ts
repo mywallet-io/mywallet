@@ -76,11 +76,11 @@ describe('loadYearRecap', () => {
     expect(selectYearRecap(getGlobal(), ACCOUNT_ID)?.recap.swapCount).toBe(3);
   });
 
-  it('waits ten seconds at least before it asks about a recap being counted again', async () => {
+  it('waits five seconds at least before it asks about a recap being counted again', async () => {
     answer({ status: 'pending', retryAfterMs: SECOND });
     await load();
 
-    await jest.advanceTimersByTimeAsync(9 * SECOND);
+    await jest.advanceTimersByTimeAsync(4 * SECOND);
     expect(countRecapRequests()).toBe(1);
 
     await jest.advanceTimersByTimeAsync(SECOND);
@@ -180,7 +180,7 @@ describe('loadYearRecap', () => {
     expect(selectYearRecap(getGlobal(), ACCOUNT_ID)?.recap.swapCount).toBe(3);
   });
 
-  it('does not ask for a wallet whose stories have been shown or whose invitation was closed', async () => {
+  it('asks for a wallet whose banner the user has closed, as its capsule opens the stories', async () => {
     answer(READY);
     setGlobal({
       ...getGlobal(),
@@ -191,9 +191,51 @@ describe('loadYearRecap', () => {
     });
 
     await load();
-    await jest.advanceTimersByTimeAsync(MINUTE);
 
-    expect(callApi).not.toHaveBeenCalled();
+    expect(selectYearRecap(getGlobal(), ACCOUNT_ID)).toBeDefined();
+  });
+
+  it('asks once about a recap kept from the last launch, shows it meanwhile and then the new one', async () => {
+    keepRecapFromLastLaunch();
+    answer(READY);
+    getActions().loadYearRecap({ accountId: ACCOUNT_ID });
+    expect(selectYearRecap(getGlobal(), ACCOUNT_ID)?.recap.swapCount).toBe(1);
+
+    await load();
+    expect(countRecapRequests()).toBe(1);
+    expect(selectYearRecap(getGlobal(), ACCOUNT_ID)?.recap).toEqual(RECAP);
+
+    await load();
+    expect(countRecapRequests()).toBe(1);
+  });
+
+  it.each<[string, ApiYearRecapAnswer | undefined]>([
+    ['the request fails', undefined],
+    ['the backend counts the recap anew', { status: 'pending', retryAfterMs: 5 * SECOND }],
+  ])('keeps the recap from the last launch while %s', async (_, firstAnswer) => {
+    keepRecapFromLastLaunch();
+    answer(firstAnswer);
+    await load();
+    expect(countRecapRequests()).toBe(1);
+    expect(selectYearRecap(getGlobal(), ACCOUNT_ID)?.recap.swapCount).toBe(1);
+
+    answer(READY);
+    await jest.advanceTimersByTimeAsync(5 * SECOND);
+    expect(countRecapRequests()).toBe(2);
+    expect(selectYearRecap(getGlobal(), ACCOUNT_ID)?.recap.swapCount).toBe(3);
+  });
+
+  it('takes away the recap kept from the last launch once the backend gives the wallet none', async () => {
+    openWallet('UQ-wallet-with-a-withdrawn-recap');
+    keepRecapFromLastLaunch('UQ-wallet-with-a-withdrawn-recap');
+    answer({ status: 'disabled' });
+
+    await load();
+    expect(countRecapRequests()).toBe(1);
+    expect(selectYearRecap(getGlobal(), ACCOUNT_ID)).toBeUndefined();
+
+    await load();
+    expect(countRecapRequests()).toBe(1);
   });
 
   // The last case of the account: it is asked about no more until the app starts again
@@ -246,6 +288,15 @@ function openWallet(address = 'UQ-wallet') {
       [OTHER_ACCOUNT_ID]: { type: 'mnemonic', byChain: { ton: { address: 'UQ-other-wallet' } } },
     } },
     byAccountId: {},
+  });
+}
+
+function keepRecapFromLastLaunch(address = 'UQ-wallet') {
+  setGlobal({
+    ...getGlobal(),
+    byAccountId: { [ACCOUNT_ID]: { yearRecap: {
+      recap: { ...RECAP, swapCount: 1 }, baseCurrency: 'USD', addressByChain: { ton: address }, isFromLastLaunch: true,
+    } } },
   });
 }
 

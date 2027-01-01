@@ -31,6 +31,10 @@ jest.mock('./backend', () => ({
 }));
 
 const mockFetch = jest.fn();
+const mockRpc = jest.fn();
+jest.mock('socket.io-client', () => ({
+  io: () => ({ connected: true, on: jest.fn(), timeout: () => ({ emitWithAck: mockRpc }) }),
+}));
 jest.mock('../../util/ThrottledFetcher', () => ({
   fetchWithThrottledProvider: (...args: unknown[]) => mockFetch(...args),
   getProviderFetchRetryPolicy: () => undefined,
@@ -116,7 +120,7 @@ describe('token updates', () => {
 
   it('only sends repeated updates when explicitly requested', async () => {
     const cache = getTokensCache();
-    const tokenId = 'ton-event-storm-regression';
+    const tokenId = buildTokenId('ton', `0:${'8'.repeat(64)}`);
     const token = makeToken(tokenId, 'ton', `0:${'8'.repeat(64)}`);
     const previousToken = cache.byTokenId[tokenId];
     const sendUpdate = jest.fn();
@@ -316,20 +320,27 @@ describe('token updates across a UI reconnect', () => {
 });
 
 describe('backend token catalog and prices', () => {
+  let transport: typeof import('../transport/config');
   let sdk: typeof import('./tokens');
   let backend: typeof import('./backend');
   type Reply = { body: unknown; status?: number; error?: Error; pending?: Promise<void> };
   let replies: Record<string, Reply>;
-  const token = makeToken('catalog-token', 'ton', 'catalog-address', { priceUsd: 2, percentChange24h: 3 });
+  const token = makeToken(
+    'ton:EQA-rPSACIW8hJL1IXaYAZUQva_Fb4i81pF1U2XwbbyTTo8Y', 'ton', 'EQA-rPSACIW8hJL1IXaYAZUQva_Fb4i81pF1U2XwbbyTTo8Y',
+    { priceUsd: 2, percentChange24h: 3 },
+  );
   const { priceUsd, percentChange24h, ...catalogToken } = token;
 
   beforeEach(() => {
     jest.useFakeTimers();
     mockFetch.mockReset();
+    mockRpc.mockReset();
     jest.isolateModules(() => {
       sdk = jest.requireActual('./tokens');
+      transport = jest.requireActual('../transport/config');
       backend = jest.requireActual('./backend');
       jest.requireMock('./backend').callBackendGet.mockImplementation(backend.callBackendGet);
+      jest.requireMock('./backend').addBackendHeadersToSocketUrl = backend.addBackendHeadersToSocketUrl;
     });
     sdk.tokensPreload.resolve();
     replies = {
@@ -360,27 +371,140 @@ describe('backend token catalog and prices', () => {
   const compactPath = '/assets/prices?format=compact-v1';
   const compact = {
     catalogVersion: 'v1',
-    pricesHash: '9034908425cfd6c9719fb16c4ae9ca2f93b2e8f5625d5e422c439fac07c014a8',
+    pricesHash: 'd35998ba6825f027ff2decf973f50afcb906afb6c4ba3fa0435607eac4ff9755',
     pricesByIndex: JSON.parse('[[2,3],null,[7,null]]') as unknown[],
     rates: CURRENCY_RATES,
     swapPolicyVersion: 'p1',
   };
   const assets = [
     catalogToken,
-    { ...catalogToken, tokenId: 'gap', chain: 'unsupported' },
-    { ...catalogToken, tokenId: 'last' },
+    { ...catalogToken, tokenId: 'unsupported:gap', chain: 'unsupported' },
+    { ...catalogToken, tokenId: 'zcash:native', chain: 'zcash', tokenAddress: undefined },
   ];
+
+  const full = {
+    catalogVersion: 'v1',
+    prices: { [token.tokenId]: [2, 3], [assets[2].tokenId]: [7, undefined] },
+    rates: CURRENCY_RATES,
+    swapPolicyVersion: 'p1',
+  };
+
+  it('reads indexed prices over the socket once the catalog is loaded and accepts a full map', async () => {
+    transport.setIsBackendTransportEnabled(true);
+    replies['/assets/catalog'].body = { version: 'v1', assets };
+    const rates = jest.fn();
+    mockRpc.mockResolvedValueOnce({ ok: true, result: full })
+      .mockResolvedValueOnce({ ok: true, result: compact })
+      .mockResolvedValueOnce({ ok: true, result: replies['/assets/prices'].body });
+
+    await sdk.fetchBackendTokens('en', rates);
+    const { rows } = await sdk.fetchBackendTokens('en', rates);
+    expect(rows.map((row) => [row.tokenId, row.priceUsd])).toEqual([
+      [token.tokenId, 2], [assets[2].tokenId, 7],
+    ]);
+    expect(rates.mock.calls).toEqual([[CURRENCY_RATES], [CURRENCY_RATES]]);
+    expect(sdk.getCatalogSwapAssets()?.[assets[2].tokenId].priceUsd).toBe(7);
+    expect((await sdk.fetchBackendTokens('en')).rows[0].priceUsd).toBe(2);
+    expect(mockRpc.mock.calls.map(([, payload]) => payload)).toEqual([
+      { method: 'getAssetsPrices', params: undefined },
+      { method: 'getAssetsPrices', params: { format: 'compact-v1', catalogVersion: 'v1' } },
+      { method: 'getAssetsPrices', params: { format: 'compact-v1', catalogVersion: 'v1' } },
+    ]);
+    expect(requestCount('/assets/prices')).toBe(0);
+  });
+
+  it('starts over the socket with one price request and one catalog even when their versions differ', async () => {
+    transport.setIsBackendTransportEnabled(true);
+    replies['/assets/catalog'].body = { version: 'v1', assets };
+    mockRpc.mockResolvedValue({ ok: true, result: { ...full, catalogVersion: 'v2' } });
+
+    await sdk.fetchBackendTokens('en');
+    expect(mockRpc.mock.calls.map(([, payload]) => payload.params)).toEqual([undefined]);
+    expect(requestCount('/assets/catalog')).toBe(1);
+
+    replies['/assets/catalog'].body = { version: 'v2', assets };
+    expect((await sdk.fetchBackendTokens('en')).rows[0].priceUsd).toBe(2);
+    expect(mockRpc).toHaveBeenCalledTimes(2);
+    expect(requestCount('/assets/catalog')).toBe(2);
+  });
+
+  it('refreshes a stale catalog from a single full reply and keeps compact polling', async () => {
+    transport.setIsBackendTransportEnabled(true);
+    replies['/assets/catalog'].body = { version: 'v1', assets };
+    mockRpc.mockResolvedValueOnce({ ok: true, result: full })
+      .mockResolvedValueOnce({ ok: true, result: {
+        catalogVersion: 'v2', prices: { [token.tokenId]: [9, 3] }, swapPolicyVersion: 'p1',
+      } })
+      .mockResolvedValueOnce({ ok: true, result: { ...compact, catalogVersion: 'v2' } });
+
+    await sdk.fetchBackendTokens('en');
+    replies['/assets/catalog'].body = { version: 'v2', assets };
+    expect((await sdk.fetchBackendTokens('en')).rows[0].priceUsd).toBe(9);
+    expect((await sdk.fetchBackendTokens('en')).rows[0].priceUsd).toBe(2);
+    expect(requestCount('/assets/catalog')).toBe(2);
+    expect(requestCount('/assets/prices')).toBe(0);
+    expect(mockRpc.mock.calls.map(([, payload]) => payload.params)).toEqual([
+      undefined,
+      { format: 'compact-v1', catalogVersion: 'v1' },
+      { format: 'compact-v1', catalogVersion: 'v2' },
+    ]);
+  });
+
+  it('retries a mismatched socket snapshot on the same transport and resumes compact after five minutes', async () => {
+    transport.setIsBackendTransportEnabled(true);
+    replies['/assets/catalog'].body = { version: 'v1', assets };
+    const swapped = { ...compact, pricesByIndex: [...compact.pricesByIndex].reverse() };
+    mockRpc.mockResolvedValueOnce({ ok: true, result: full })
+      .mockResolvedValueOnce({ ok: true, result: swapped })
+      .mockResolvedValue({ ok: true, result: full });
+
+    await sdk.fetchBackendTokens('en');
+    expect((await sdk.fetchBackendTokens('en')).rows[0].priceUsd).toBe(2);
+    await sdk.fetchBackendTokens('en');
+    jest.advanceTimersByTime(5 * MINUTE);
+    await sdk.fetchBackendTokens('en');
+    expect(mockRpc.mock.calls.map(([, payload]) => payload.params)).toEqual([
+      undefined,
+      { format: 'compact-v1', catalogVersion: 'v1' },
+      { format: 'full-retry' },
+      undefined,
+      { format: 'compact-v1', catalogVersion: 'v1' },
+    ]);
+    expect(requestCount('/assets/prices')).toBe(0);
+    expect(requestCount('/assets/catalog')).toBe(1);
+  });
+
+  it.each([true, false])('ends a load over HTTP when the transport switches from socket=%s', async (socket) => {
+    const pending = new Deferred();
+    transport.setIsBackendTransportEnabled(socket);
+    replies['/assets/catalog'].body = { version: 'v1', assets };
+    mockRpc.mockResolvedValue({ ok: true, result: full });
+    if (socket) await sdk.fetchBackendTokens('en');
+
+    const mismatch = { ...compact, catalogVersion: 'stale' };
+    replies[compactPath] = { body: mismatch, pending: pending.promise };
+    if (socket) mockRpc.mockImplementationOnce(() => pending.promise.then(() => ({ ok: true, result: mismatch })));
+    const request = sdk.fetchBackendTokens('en');
+    await jest.advanceTimersByTimeAsync(0);
+    transport.setIsBackendTransportEnabled(!socket);
+    pending.resolve();
+    expect((await request).rows[0].priceUsd).toBe(2);
+    expect(mockRpc.mock.calls.map(([, payload]) => payload.params)).toEqual(
+      socket ? [undefined, { format: 'compact-v1', catalogVersion: 'v1' }] : [],
+    );
+    expect(requestCount('/assets/prices')).toBe(socket ? 1 : 2);
+  });
 
   it('joins compact prices before filtering and keeps holes, rates and swap policy', async () => {
     replies[compactPath] = { body: compact };
     replies['/assets/catalog'].body = { version: 'v1', assets };
     const onRates = jest.fn();
-    const rows = await sdk.fetchBackendTokens('en', onRates);
+    const { rows } = await sdk.fetchBackendTokens('en', onRates);
     expect(rows.map((row) => [row.tokenId, row.priceUsd, row.percentChange24h])).toEqual([
-      ['catalog-token', 2, 3], ['last', 7, undefined],
+      [token.tokenId, 2, 3], ['zcash:native', 7, undefined],
     ]);
-    expect(sdk.getCatalogSwapAssets()?.gap.priceUsd).toBe(0);
-    expect(sdk.getCatalogSwapAssets()?.last.priceUsd).toBe(7);
+    expect(sdk.getCatalogSwapAssets()?.['unsupported:gap'].priceUsd).toBe(0);
+    expect(sdk.getCatalogSwapAssets()?.['zcash:native'].priceUsd).toBe(7);
     expect(onRates.mock.calls).toEqual([[CURRENCY_RATES]]);
     expect(requestCount('/assets/prices')).toBe(1);
   });
@@ -389,27 +513,27 @@ describe('backend token catalog and prices', () => {
     ['version', { ...compact, catalogVersion: 'other' }, assets],
     ['length', {
       ...compact, pricesByIndex: [[2, 3]],
-      pricesHash: '26b4db2654337f466540c2462870a4a7708954e669eb2352a8eb1c5b991f55d8',
+      pricesHash: 'af803e9eabb0ea77c9b5b236829dbba849dcfd67b98790c5fd665c656f514732',
     }, assets],
     ['catalog order', {
-      ...compact, pricesHash: '3eb08dcbabcf3ce4ef9403967ca52a215baf172f84f901b0fc2b0ba27505dcca',
+      ...compact, pricesHash: '35207dfe3980747de4134aeb8539e9f227b21098f584aab90ef12a98c4a71f9d',
     }, [...assets].reverse()],
     ['duplicate', {
-      ...compact, pricesHash: '0aa4da6a154d6af05391f3ba6e8bc9b106461a855110456e5fc9b525316cc659',
+      ...compact, pricesHash: 'e42e0f1f031675008275d99bc3b4bed65ed83d4306350e0a5470f3b79fbe7e87',
     }, [catalogToken, catalogToken, assets[2]]],
     ['price order', { ...compact, pricesByIndex: [...compact.pricesByIndex].reverse() }, assets],
     ['hash', { ...compact, pricesHash: undefined }, assets],
     ['tuple', {
       ...compact, pricesByIndex: [compact.pricesByIndex[0], [], compact.pricesByIndex[2]],
-      pricesHash: '53e2d64f75e804e4501d1ca5df9b09ccc108b23a10bbeeb4859102785f53c5ce',
+      pricesHash: '9d3c5763e1be108f268270fcc16ddfd28055181def844e2694fb964381f2ab13',
     }, assets],
   ] as const)('uses one full response on a compact %s mismatch', async (_, body, catalog) => {
     replies[compactPath] = { body: { ...body, rates: undefined } };
     replies['/assets/catalog'].body = { version: 'v1', assets: catalog };
     const onRates = jest.fn();
-    const rows = await sdk.fetchBackendTokens('en', onRates);
+    const { rows } = await sdk.fetchBackendTokens('en', onRates);
     expect(rows.find((row) => row.tokenId === token.tokenId)?.priceUsd).toBe(2);
-    expect(rows.find((row) => row.tokenId === 'last')?.priceUsd).toBeUndefined();
+    expect(rows.find((row) => row.tokenId === 'zcash:native')?.priceUsd).toBeUndefined();
     expect(onRates.mock.calls).toEqual([[undefined]]);
     expect(mockFetch.mock.calls.map(([url]) => new URL(url)).filter((url) => url.pathname === '/assets/prices')
       .map((url) => url.search)).toEqual(['?format=compact-v1', '']);
@@ -429,7 +553,7 @@ describe('backend token catalog and prices', () => {
     expect(requestCount('/assets/prices')).toBe(2);
     replies['/assets/catalog'].body = { version: 'v1', assets: [{ ...catalogToken, isSwapRestricted: true }] };
     pending.resolve();
-    expect((await request)[0].priceUsd).toBe(4);
+    expect((await request).rows[0].priceUsd).toBe(4);
     expect(sdk.getCatalogSwapAssets()).toEqual({});
     expect(onRates.mock.calls).toEqual([[CURRENCY_RATES], [rates]]);
     await sdk.fetchBackendTokens('en');
@@ -485,12 +609,12 @@ describe('backend token catalog and prices', () => {
 
     for (const price of [4, 5]) {
       replies['/assets/prices'].body = { catalogVersion: 'v1', prices: { [token.tokenId]: [price, 3] } };
-      const rows = await sdk.fetchBackendTokens('en');
+      const { rows } = await sdk.fetchBackendTokens('en');
       expect(rows[0].priceUsd).toBe(price);
     }
     await jest.advanceTimersByTimeAsync(5 * MINUTE);
     replies[compactPath] = { body: compact };
-    const refreshed = await sdk.fetchBackendTokens('en');
+    const { rows: refreshed } = await sdk.fetchBackendTokens('en');
     expect(refreshed[0].priceUsd).toBe(2);
     expect(mockFetch.mock.calls.map(([url]) => new URL(url)).filter((url) => url.pathname === '/assets/prices')
       .map((url) => url.search)).toEqual(['?format=compact-v1', '', '', '', '?format=compact-v1']);
@@ -550,6 +674,105 @@ describe('backend token catalog and prices', () => {
     expect(onCurrencyRates.mock.calls).toEqual([[undefined]]);
   });
 
+  it('counts a token as listed only from the load of a catalog that lists it until one that drops it', async () => {
+    expect(sdk.isTokenInBackendCatalog(token.tokenId)).toBe(false);
+
+    await sdk.updateTokensFromBackend(jest.fn());
+    expect(sdk.isTokenInBackendCatalog(token.tokenId)).toBe(true);
+
+    replies['/assets/prices'].body = { catalogVersion: 'v2', prices: {} };
+    replies['/assets/catalog'].body = { version: 'v2', assets: [] };
+    await sdk.updateTokensFromBackend(jest.fn());
+
+    expect(sdk.getTokenById(token.tokenId)?.isFromBackend).toBe(true);
+    expect(sdk.isTokenInBackendCatalog(token.tokenId)).toBe(false);
+  });
+
+  it('keeps a token dropped by a newer catalog unlisted when an older update finishes after it', async () => {
+    await sdk.updateTokensFromBackend(jest.fn());
+    const olderPrices = new Deferred();
+    replies['/assets/prices'] = { body: replies['/assets/prices'].body, pending: olderPrices.promise };
+    const olderUpdate = sdk.updateTokensFromBackend(jest.fn());
+    while (requestCount('/assets/prices') < 2) await Promise.resolve();
+
+    replies['/assets/prices'] = { body: { catalogVersion: 'v2', prices: {} } };
+    replies['/assets/catalog'].body = { version: 'v2', assets: [] };
+    await sdk.updateTokensFromBackend(jest.fn());
+    olderPrices.resolve();
+    await olderUpdate;
+
+    expect(sdk.isTokenInBackendCatalog(token.tokenId)).toBe(false);
+  });
+
+  it('keeps a dropped token unlisted when an older catalog arrives late and the next refresh fails', async () => {
+    await sdk.updateTokensFromBackend(jest.fn());
+    const olderCatalog = new Deferred();
+    replies['/assets/prices'] = { body: { catalogVersion: 'v2', prices: {} } };
+    replies['/assets/catalog'] = { body: { version: 'v2', assets: [catalogToken] }, pending: olderCatalog.promise };
+    const olderUpdate = sdk.updateTokensFromBackend(jest.fn());
+    while (requestCount('/assets/catalog') < 2) await Promise.resolve();
+
+    replies['/assets/prices'] = { body: { catalogVersion: 'v3', prices: {} } };
+    replies['/assets/catalog'] = { body: { version: 'v3', assets: [] } };
+    await sdk.updateTokensFromBackend(jest.fn());
+    olderCatalog.resolve();
+    await olderUpdate;
+
+    // The next poll keeps the cached catalog when its refresh fails
+    replies['/assets/prices'] = { body: { catalogVersion: 'v4', prices: {} } };
+    replies['/assets/catalog'] = { body: {}, error: new Error('Offline') };
+    await sdk.updateTokensFromBackend(jest.fn());
+
+    expect(requestCount('/assets/catalog')).toBeGreaterThan(3);
+    expect(sdk.isTokenInBackendCatalog(token.tokenId)).toBe(false);
+  });
+
+  it.each([
+    ['its prices fail', false],
+    ['the full prices fail after the compact ones do not match it', true],
+  ])('keeps a token unlisted once a catalog in another language drops it and %s', async (_, isColdRetry) => {
+    await sdk.updateTokensFromBackend(jest.fn(), { langCode: 'en' });
+    replies['/assets/catalog'] = { body: { version: 'v2', assets: [] } };
+    replies['/assets/prices'] = { body: {}, error: new Error('Offline') };
+    if (isColdRetry) replies[compactPath] = { body: compact };
+
+    await expect(sdk.updateTokensFromBackend(jest.fn(), { langCode: 'ru' })).rejects.toThrow('Offline');
+    await jest.advanceTimersByTimeAsync(0);
+
+    expect(requestCount('/assets/catalog')).toBe(2);
+    expect(sdk.isTokenInBackendCatalog(token.tokenId)).toBe(false);
+  });
+
+  describe.each([
+    ['still prices the cached catalog', 'v1', 0],
+    ['fails to refresh the cached catalog', 'v3', DEFAULT_RETRIES],
+  ])('when an update started during the load of a catalog that drops a token %s', (_, laterVersion, failedCount) => {
+    it.each([false, true])('keeps the token unlisted (that update finishes first: %s)', async (isLaterFirst) => {
+      await sdk.updateTokensFromBackend(jest.fn());
+      const newerCatalog = new Deferred();
+      replies['/assets/prices'] = { body: { catalogVersion: 'v2', prices: {} } };
+      replies['/assets/catalog'] = { body: { version: 'v2', assets: [] }, pending: newerCatalog.promise };
+      const earlierUpdate = sdk.updateTokensFromBackend(jest.fn());
+      while (requestCount('/assets/catalog') < 2) await Promise.resolve();
+
+      const laterPrices = new Deferred();
+      replies['/assets/prices'] = { body: { catalogVersion: laterVersion, prices: {} }, pending: laterPrices.promise };
+      replies['/assets/catalog'] = { body: {}, error: new Error('Offline') };
+      const laterUpdate = sdk.updateTokensFromBackend(jest.fn());
+      if (isLaterFirst) {
+        laterPrices.resolve();
+        await laterUpdate;
+      }
+      newerCatalog.resolve();
+      await earlierUpdate;
+      laterPrices.resolve();
+      await laterUpdate;
+
+      expect(requestCount('/assets/catalog')).toBe(2 + failedCount);
+      expect(sdk.isTokenInBackendCatalog(token.tokenId)).toBe(false);
+    });
+  });
+
   it('rejects an undefined prices response without reporting valid rates', async () => {
     jest.requireMock('./backend').callBackendGet.mockResolvedValueOnce(undefined);
     const onCurrencyRates = jest.fn();
@@ -568,7 +791,7 @@ describe('backend token catalog and prices', () => {
     expect(requestCount('/assets/catalog')).toBe(2);
 
     replies['/assets/catalog'].body = { version: 'v2', assets: [{ ...catalogToken, localizedName: 'Localized' }] };
-    expect((await sdk.fetchBackendTokens('ru'))[0].localizedName).toBe('Localized');
+    expect((await sdk.fetchBackendTokens('ru')).rows[0].localizedName).toBe('Localized');
     await sdk.fetchBackendTokens('ru');
     expect(requestCount('/assets/catalog')).toBe(3);
     expect(mockFetch.mock.calls.map(([url]) => new URL(url))
@@ -578,8 +801,13 @@ describe('backend token catalog and prices', () => {
   });
 
   it('joins the legacy token fields and preserves UI handling of absent prices and null changes', async () => {
+    const [nullChangeAddress, unpricedAddress] = [`0:${'c'.repeat(64)}`, `0:${'d'.repeat(64)}`];
+    const nullChangeId = buildTokenId('ton', nullChangeAddress);
+    const unpricedId = buildTokenId('ton', unpricedAddress);
     const assets = [
-      catalogToken, { ...catalogToken, tokenId: 'null-change' }, { ...catalogToken, tokenId: 'unpriced' },
+      catalogToken,
+      { ...catalogToken, tokenId: nullChangeId, tokenAddress: nullChangeAddress },
+      { ...catalogToken, tokenId: unpricedId, tokenAddress: unpricedAddress },
     ];
     const legacyTokens: ApiTokenWithMaybePrice[] = [
       { ...token, precision: 2 },
@@ -590,28 +818,28 @@ describe('backend token catalog and prices', () => {
     replies['/assets/prices'].body = {
       catalogVersion: 'v1',
       // eslint-disable-next-line no-null/no-null
-      prices: { [token.tokenId]: [2, 3], 'null-change': [4, null], 'unknown-tokenId': [99, 1] },
+      prices: { [token.tokenId]: [2, 3], [nullChangeId]: [4, null], 'unknown-tokenId': [99, 1] },
     };
     // JSON null from the legacy endpoint follows the same nullish merge path as an absent change
     replies['/assets'].body = legacyTokens.map((item) => (
       // eslint-disable-next-line no-null/no-null
-      item.tokenId === 'null-change' ? { ...item, percentChange24h: null } : item
+      item.tokenId === nullChangeId ? { ...item, percentChange24h: null } : item
     ));
 
-    const joined = await sdk.fetchBackendTokens();
+    const { rows: joined } = await sdk.fetchBackendTokens();
     expect(joined).toStrictEqual(legacyTokens);
     const legacy = await backend.callBackendGet<ApiTokenWithPrice[]>('/assets');
     for (const item of legacy) {
       item.isFromBackend = true;
       item.isPriceFromBackend = item.priceUsd !== undefined;
     }
-    await sdk.updateTokens([makeToken('null-change', 'ton', 'catalog-address', { percentChange24h: 7 })]);
+    await sdk.updateTokens([makeToken(nullChangeId, 'ton', nullChangeAddress, { percentChange24h: 7 })]);
     await sdk.updateTokens(legacy);
     const expected = legacy.map(({ tokenId }) => sdk.getTokensCache().byTokenId[tokenId]);
     await sdk.updateTokensFromBackend(jest.fn());
     expect(legacy.map(({ tokenId }) => sdk.getTokensCache().byTokenId[tokenId])).toEqual(expected);
-    expect(sdk.getTokensCache().byTokenId['null-change'].percentChange24h).toBe(7);
-    expect(sdk.getTokensCache().byTokenId.unpriced.isPriceFromBackend).toBe(false);
+    expect(sdk.getTokensCache().byTokenId[nullChangeId].percentChange24h).toBe(7);
+    expect(sdk.getTokensCache().byTokenId[unpricedId].isPriceFromBackend).toBe(false);
     expect(sdk.getTokensCache().byTokenId['unknown-tokenId']).toBeUndefined();
   });
 
@@ -619,13 +847,13 @@ describe('backend token catalog and prices', () => {
     path,
   ) => {
     replies[path] = { body: { error: 'Not found' }, status: 404 };
-    expect(await sdk.fetchBackendTokens('ru')).toEqual([token]);
+    expect((await sdk.fetchBackendTokens('ru')).rows).toEqual([token]);
     expect(requestCount(path)).toBe(1);
     const pricesCount = requestCount('/assets/prices');
     const catalogCount = requestCount('/assets/catalog');
     await jest.advanceTimersByTimeAsync(HOUR - 1);
     const onCurrencyRates = jest.fn();
-    expect(await sdk.fetchBackendTokens('ru', onCurrencyRates)).toEqual([token]);
+    expect((await sdk.fetchBackendTokens('ru', onCurrencyRates)).rows).toEqual([token]);
     expect(onCurrencyRates.mock.calls).toEqual([[undefined]]);
     expect(requestCount('/assets/prices')).toBe(pricesCount);
     expect(requestCount('/assets/catalog')).toBe(catalogCount);
@@ -638,6 +866,22 @@ describe('backend token catalog and prices', () => {
     expect(requestCount('/assets/prices')).toBe(pricesCount + 1);
     expect(requestCount('/assets/catalog')).toBe(catalogCount + 1);
     expect(requestCount('/assets')).toBe(2);
+  });
+
+  it('lists the tokens of the unchanged catalog again once the legacy data of a 404 expires', async () => {
+    replies['/assets/catalog'].body = { version: 'v1', assets: [] };
+    await sdk.updateTokensFromBackend(jest.fn());
+    replies['/assets/prices'] = { body: { error: 'Not found' }, status: 404 };
+    await sdk.updateTokensFromBackend(jest.fn());
+    expect(sdk.isTokenInBackendCatalog(token.tokenId)).toBe(true);
+
+    replies['/assets/prices'] = { body: { catalogVersion: 'v1', prices: {} } };
+    await jest.advanceTimersByTimeAsync(HOUR);
+    await sdk.updateTokensFromBackend(jest.fn());
+    await sdk.updateTokensFromBackend(jest.fn());
+
+    expect(requestCount('/assets/catalog')).toBe(2);
+    expect(sdk.isTokenInBackendCatalog(token.tokenId)).toBe(false);
   });
 
   it.each(['network', '500'])('keeps the cold catalog after a prices %s failure and settles preload', async (
@@ -662,6 +906,7 @@ describe('backend token catalog and prices', () => {
     await sdk.updateTokensFromBackend(onUpdate);
     expect(requestCount('/assets/prices')).toBe(DEFAULT_RETRIES + 1);
     expect(requestCount('/assets/catalog')).toBe(1);
+    expect(sdk.isTokenInBackendCatalog(token.tokenId)).toBe(true);
   });
 
   it('shares an in-flight catalog between parallel updates', async () => {
@@ -697,7 +942,7 @@ describe('backend token catalog and prices', () => {
     expect(requestCount('/assets/catalog')).toBe(1);
 
     pending.resolve();
-    expect(await request).toEqual([{ ...token, precision: 2 }]);
+    expect((await request).rows).toEqual([{ ...token, precision: 2 }]);
   });
 
   it('uses legacy after prices return 404 even when the parallel catalog rejects later', async () => {
@@ -709,7 +954,7 @@ describe('backend token catalog and prices', () => {
 
     try {
       const request = sdk.fetchBackendTokens('en');
-      const result = expect(request).resolves.toEqual([token]);
+      const result = expect(request).resolves.toHaveProperty('rows', [token]);
       await jest.advanceTimersByTimeAsync(0);
       expect(requestCount('/assets/prices')).toBe(1);
       expect(requestCount('/assets/catalog')).toBe(1);
@@ -731,7 +976,7 @@ describe('backend token catalog and prices', () => {
 
   it('accepts a different catalog version and checks it again on the next call', async () => {
     replies['/assets/catalog'].body = { version: 'other-pod', assets: [catalogToken] };
-    expect(await sdk.fetchBackendTokens()).toStrictEqual([{
+    expect((await sdk.fetchBackendTokens()).rows).toStrictEqual([{
       ...catalogToken, priceUsd: undefined, percentChange24h: undefined,
     }]);
     replies['/assets/catalog'].body = { version: 'v1', assets: [catalogToken] };
@@ -744,7 +989,7 @@ describe('backend token catalog and prices', () => {
     await sdk.fetchBackendTokens('en');
     replies['/assets/prices'].body = { catalogVersion: 'v2', prices: { [token.tokenId]: [5, 6] } };
     replies['/assets/catalog'].error = new Error('Offline');
-    expect(await sdk.fetchBackendTokens('en')).toStrictEqual([{
+    expect((await sdk.fetchBackendTokens('en')).rows).toStrictEqual([{
       ...catalogToken, priceUsd: undefined, percentChange24h: undefined,
     }]);
     expect(requestCount('/assets/catalog')).toBe(1 + DEFAULT_RETRIES);

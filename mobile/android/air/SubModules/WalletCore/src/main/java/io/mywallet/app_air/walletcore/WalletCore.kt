@@ -88,6 +88,13 @@ val ALL_STAKING_POOLS = setOf(
 
 const val MFA_BOT_URL = "https://t.me/tgmfabot/auth"
 
+val APP_ICON_URL
+    get() = if (ApplicationContextHolder.isGramWallet) {
+        "https://static.gramwallet.io/gramwallet/icon-288.png"
+    } else {
+        "https://static.mywallet.io/mywallet/icon-288.png"
+    }
+
 fun buildMfaStartParam(id: String): String {
     val appPrefix = if (ApplicationContextHolder.isGramWallet) "g" else "m"
     return "${appPrefix}_$id"
@@ -866,10 +873,11 @@ object WalletCore {
                                 update.isUpdating == true
                             )
 
-                            "balance" -> AccountStore.setUpdatingBalance(
-                                accountId,
-                                update.isUpdating == true
-                            )
+                            "balance" -> {
+                                val isUpdating = update.isUpdating == true
+                                AccountStore.setUpdatingBalance(accountId, isUpdating)
+                                if (!isUpdating) BalanceStore.onBalancesUpdateEnded(accountId)
+                            }
                         }
                         notifyEvent(WalletEvent.UpdatingStatusChanged)
                     }
@@ -972,17 +980,11 @@ object WalletCore {
 
             is ApiUpdate.ApiUpdateNewActivities -> {
                 if (AccountStore.activeAccountId != update.accountId) return
-                val pendingActivities = update.pendingActivities
-                pendingActivities?.takeIf { it.isNotEmpty() }?.let {
-                    ensureMainThread {
-                        notifyEvent(WalletEvent.ReceivedPendingActivities(update.accountId, it))
-                    }
-                }
                 ActivityStore.newActivities(
                     context = bridge?.context ?: ApplicationContextHolder.applicationContext,
                     accountId = update.accountId,
                     newActivities = update.activities.orEmpty(),
-                    pendingActivities = pendingActivities,
+                    pendingActivities = update.pendingActivities,
                     chain = update.chain
                 )
             }

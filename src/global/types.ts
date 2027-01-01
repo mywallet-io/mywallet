@@ -484,7 +484,7 @@ export type DialogType = {
   noBackdropClose?: boolean;
   isInAppLock?: boolean;
   buttons?: {
-    confirm: { title?: string; action?: DialogAction; isDestructive?: boolean };
+    confirm: { title?: string; action?: DialogAction; isDestructive?: boolean; shouldStayOpen?: boolean };
     cancel?: { title?: string };
   };
 };
@@ -943,6 +943,7 @@ export interface AccountChain {
   address: string;
   domain?: string;
   isMultisig?: true;
+  canOthersSpend?: true;
   extensionState?: ApiTonExtensionState;
   derivation?: ApiDerivation;
   /** Is set only in hardware accounts */
@@ -952,6 +953,7 @@ export interface AccountChain {
   mfa?: {
     address: string;
     user?: {
+      id?: string;
       name: string;
       username?: string;
       avatarUrl?: string;
@@ -1041,6 +1043,8 @@ export interface YearRecapEntry {
   baseCurrency: ApiBaseCurrency;
   /** Whose year it is, as an account id can come back for another wallet */
   addressByChain: Partial<Record<ApiChain, string>>;
+  /** It shows at once after a restart, and the backend, which may have counted it anew or withdrawn it, is asked again */
+  isFromLastLaunch?: true;
 }
 
 export interface AccountState {
@@ -1347,6 +1351,8 @@ export interface GlobalState {
     toAddress?: string;
     toAddressName?: string;
     resolvedAddress?: string;
+    /** See `domainAddressChain` of `ApiCheckTransactionDraftResult` */
+    domainAddressChain?: ApiChain;
     error?: string;
     /** The transaction draft check has rejected `toAddress`, which the address format check alone can't detect */
     toAddressError?: ApiAnyDisplayError;
@@ -1404,6 +1410,8 @@ export interface GlobalState {
     amountOutMin?: string;
     /** In percent; negative when the venue does not measure it */
     priceImpact?: number;
+    /** In percent, how far the venue values the output above the input; then there is no price impact to show */
+    rateAboveMarket?: number;
     activityId?: string;
     mfaRequestHash?: string;
     error?: string;
@@ -1448,6 +1456,8 @@ export interface GlobalState {
     currentCexPrivacyPolicyUrl?: string;
     currentCexAmlKycPolicyUrl?: string;
     maxAmountFromBackend?: string;
+    /** The pair the form opened with, until an estimate answers. `isUnavailable` is the backend's early refusal of it. */
+    pairCheck?: { tokenInId: string; tokenOutId: string; isUnavailable?: true };
     swapHint?: ApiSwapHint;
     swapQuoteHint?: Exclude<ApiSwapHint, { type: 'external' | 'intermediate' }>;
     /** Tester-only estimate fan-out summary from the backend `debug.summary` field. */
@@ -2539,6 +2549,8 @@ export interface ActionPayloads {
   setSwapCexAddress: { toAddress: string };
   addSwapToken: { token: UserSwapToken };
   updatePendingSwaps: { forceProviderRefresh?: boolean; contextActivities?: ApiActivity[] } | undefined;
+  /** `id` is the activity that shows the route */
+  fetchSwapRouteHops: { id: string };
 
   openOnRampWidgetModal: OnRampWidgetModalParams;
   closeOnRampWidgetModal: undefined;

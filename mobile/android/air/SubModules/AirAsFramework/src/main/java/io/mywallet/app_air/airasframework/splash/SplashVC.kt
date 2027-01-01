@@ -160,7 +160,6 @@ import io.mywallet.uihome.tabs.PhoneTabsVC
 import io.mywallet.uihome.walletsTabs.WalletsTabsVC
 import io.mywallet.uihome.yearRecap.YearRecapPushRoute
 import io.mywallet.uihome.yearRecap.getYearRecapPushRoute
-import io.mywallet.uihome.yearRecap.hurryYearRecap
 import io.mywallet.uihome.yearRecap.openYearRecapFromPush
 import java.io.UnsupportedEncodingException
 import java.lang.ref.WeakReference
@@ -257,6 +256,8 @@ class SplashVC(context: Context) :
 
     fun onWindowDestroy() {
         isWindowDestroyed = true
+        // A link that comes after this waits for the next window
+        if (sharedInstance === this) sharedInstance = null
         mainHandler.removeCallbacksAndMessages(null)
         linkScope.cancel()
         pendingActivationRetry = null
@@ -1575,7 +1576,7 @@ class SplashVC(context: Context) :
                     // A form of the wallet before must not stay open to send from this one
                     YearRecapPushRoute.HOME -> window.dismissToRoot {
                         tabsVC?.showWalletHome()
-                        hurryYearRecap(accountId)
+                        openYearRecapFromPush(window, accountId)
                     }
                 }
             }

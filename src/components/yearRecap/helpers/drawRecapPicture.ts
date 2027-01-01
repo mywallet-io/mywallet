@@ -40,22 +40,24 @@ const NAME_DROP = 0.35;
 
 export const PICTURE_TYPE = 'image/jpeg';
 const PICTURE_QUALITY = 0.95;
-/** A picture goes without what its artwork has not loaded by then, such as the logo of a token */
+/** A picture goes without what its artwork, once made, has not loaded by then, such as the logo of a token */
 const LOAD_TIMEOUT = 5000;
 
 /**
  * A page of the recap as a picture to share: its artwork, its caption and the app's name, without the player around
- * them
+ * them. Drawing holds up everything else, so there is none once `getIsCancelled` says that nobody waits for it.
  */
 export async function drawRecapPicture(
   { pictureCaption, createPictureArtwork }: RecapPage, studio: RecapStudio, fonts: GlassFonts, isRtl: boolean,
+  getIsCancelled: () => boolean,
 ) {
-  const [artwork, logo] = await Promise.all([
-    studio.getArtwork(createPictureArtwork),
+  const artwork = await studio.getArtwork(createPictureArtwork);
+  const [logo] = await Promise.all([
     loadAppLogo(LOGO_SIDE * PIXEL_RATIO),
     document.fonts.load(NAME_FONT, APP_NAME),
     Promise.race([studio.getLoadedArtwork(createPictureArtwork), pause(LOAD_TIMEOUT)]),
   ]);
+  if (getIsCancelled()) return undefined;
 
   const canvas = document.createElement('canvas');
   canvas.width = SIZE.width * PIXEL_RATIO;

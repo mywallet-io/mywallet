@@ -416,9 +416,11 @@ Minimum Received: Minimo ricevuto
 Slippage: Slippage
 $swap_from_to: Scambia %from% %icon% %to%
 The exchange rate is below market value!: Il tasso di cambio è inferiore del %value% rispetto al valore di mercato!
+The exchange rate is above market value!: Il tasso di cambio è superiore del %value% rispetto al valore di mercato!
 Invalid Pair: Scambio non disponibile
 Unsupported Pair: Coppia non supportata
 We do not recommend to perform an exchange, try to specify a lower amount.: Si sconsiglia di eseguire lo scambio, prova a specificare un importo inferiore.
+The price of one of the tokens may be wrong. Make sure that both tokens are genuine.: Il prezzo di uno dei token potrebbe essere errato. Assicurati che entrambi i token siano autentici.
 $swap_minimum_received_tooltip1: Questo è l'importo minimo di nuovi token che riceverai da questo scambio, considerando le condizioni di mercato attuali, la tolleranza di slippage e il potenziale impatto sul prezzo.
 $swap_minimum_received_tooltip2: È un minimo previsto, ma se le condizioni cambiano notevolmente durante l'elaborazione dello scambio, l'importo finale potrebbe essere inferiore.
 $swap_price_impact_tooltip1: Mostra di quanto la tua operazione potrebbe modificare il prezzo del token.
@@ -2630,9 +2632,8 @@ $agent_news_all_caught_up: "🎉 Hai letto tutte le novità"
 $news_explore: "Notizie crypto e riepiloghi"
 "PerpsAddingAmount": "Aggiunta di %amount% in corso"
 "PerpsAddingToBalance": "Al saldo futures, di solito in pochi minuti."
-"PerpsRiskDisclosure": "Risk Disclosure"
-"PerpsRiskDisclosureDescription": "Trading futures with leverage involves risk. Your position may be liquidated, and you could lose the entire amount you put in."
-"PerpsRiskDisclosureUnderstand": "I understand the risks."
+"PerpsRiskDisclosure": "Avviso sui rischi"
+"PerpsRiskDisclosureDescription": "La leva amplifica sia i guadagni che le perdite. La tua posizione può essere liquidata."
 "PerpsRiskDisclosureUSPerson": "I confirm that I am not a U.S. Person (as defined in Regulation S under the U.S. Securities Act of 1933), nor am I located in the United States, or acting on behalf of or for the account or benefit of a U.S. Person."
 "$perps_status_close_only": "I futures sono limitati nella tua regione"
 "$perps_status_restricted": "I futures non sono disponibili nella tua regione"
@@ -2694,9 +2695,6 @@ $news_explore: "Notizie crypto e riepiloghi"
 "New to Futures?": "Non conosci i futures?"
 "See how it works in under 1 minute.": "Scopri come funzionano in meno di 1 minuto."
 "How Futures Work": "Come funzionano i futures"
-"$perps_consent_feature_leverage": "La leva amplifica sia i guadagni che le perdite."
-"$perps_consent_feature_liquidation": "La tua posizione può essere liquidata."
-"$perps_consent_feature_availability": "Il trading di futures non è disponibile in tutte le regioni."
 "Opening %leverage% %side% %asset%": "Apertura %leverage% %side% %asset%"
 "%leverage% %side% %asset% Opened": "%leverage% %side% %asset% aperto"
 "Position Didn't Open": "Posizione non aperta"
@@ -2714,7 +2712,7 @@ Play: Riproduci
 Pause: Pausa
 "$agent_support_attach": "Allega foto o video"
 "$agent_support_logs_requested": "L'assistenza ha richiesto i log dell'app"
-"$agent_support_logs_explanation": "I log contengono informazioni sull'app e sul dispositivo, identificativi degli account e attività nell'app. Non contengono mai la frase di recupero né le chiavi."
+"$agent_support_logs_explanation": "I log possono includere gli indirizzi completi di tutti i tuoi wallet, i domini collegati, il tuo indirizzo MFA di Telegram e il tuo ID, nome e nome utente su Telegram. Includono anche dati sull’app e sul dispositivo, gli ID degli account e le attività nell’app. Non includono mai la frase di recupero o le chiavi private."
 "$agent_support_logs_share": "Condividi log"
 "$agent_support_logs_shared": "Log condivisi"
 "$agent_support_logs_file": "File di log"
@@ -2933,6 +2931,7 @@ Open Saved Wallets: Apri wallet salvati
 $agent_snow_start: "Che nevichi"
 $agent_snow_stop: "Ferma la neve"
 $swap_safety_check_failed: "Lo scambio è stato bloccato per motivi di sicurezza. Non è stato inviato nulla."
+$domain_other_chain_address_warning: "%domain% non ha un indirizzo su %chain%, quindi viene usato il suo indirizzo %address_chain%. Assicurati che il destinatario possa accedervi su questa rete."
 $year_recap_banner_title: "Il tuo %year% in sintesi"
 $year_recap_banner_text: "Scambi, trasferimenti, staking e altro."
 $year_recap_banner_button: "Guarda"
@@ -2988,3 +2987,14 @@ $import_discovery_incomplete: "Queste reti non hanno risposto durante l'importaz
 push_year_recap_title: "Il tuo %year% in sintesi"
 push_year_recap_body: "Scambi, trasferimenti, staking e altro."
 "PerpsOrderNotSigned": "L'ordine non è stato firmato perché i suoi dati non hanno superato la verifica. Non è stato inviato nulla."
+
+Wallet Recovery: "Recupera wallet"
+$wallet_selection_unavailable: "Non è stato possibile determinare quale wallet fosse selezionato. Riprova o apri «Recupera wallet»."
+"Another Key Can Spend Your Funds": "Un’altra chiave può spendere i tuoi fondi"
+"$other_key_warning_text": "Chi possiede un’altra chiave può inviare i tuoi fondi su %chain% **senza la tua conferma**. Se non l’hai impostato tu, spostali in un wallet con nuove parole segrete."
+"$perps_risk_disclosure_consent": "Continuando, accetti questi rischi e i nostri %terms% e confermi di non essere una persona statunitense e di non trovarti negli Stati Uniti o in un'altra regione soggetta a restrizioni."
+"$perps_risk_disclosure_terms": "Termini\u00A0di\u00A0utilizzo"
+Agree and Continue: Accetta e continua
+Step %number%: Passaggio %number%
+Starts after step %number%: Inizia dopo il passaggio %number%
+$swap_route_step_note: "Gli importi esatti, la commissione e i link alle transazioni appariranno quando inizierà il passaggio."

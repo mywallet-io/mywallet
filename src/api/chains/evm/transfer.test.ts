@@ -1,6 +1,8 @@
 import { Interface } from 'ethers';
 
-import { ApiTransactionDraftError, ApiTransactionError, EvmSmartAccountError } from '../../types';
+import {
+  ApiCommonError, ApiTransactionDraftError, ApiTransactionError, EvmSmartAccountError,
+} from '../../types';
 
 import { fetchEvmWallet } from './util/account';
 import { getEvmProvider } from './util/client';
@@ -9,6 +11,7 @@ import { getTokenByAddress } from '../../common/tokens';
 import { estimateBatchUserOpFee, sendGaslessBatchUserOp } from './smartAccount/batch';
 import { waitForPimlicoUserOpOutcome } from './smartAccount/pimlicoOutcome';
 import { fetchPrivateKeyString, getSignerFromPrivateKey } from './auth';
+import { resolveEnsDomain } from './ens';
 import {
   checkTransactionDraft,
   estimateEvmSwapDiesel,
@@ -21,6 +24,7 @@ import { getErc20Balance, getWalletBalance } from './wallet';
 jest.mock('./util/client', () => ({ getEvmProvider: jest.fn() }));
 jest.mock('./util/account', () => ({ fetchEvmWallet: jest.fn() }));
 jest.mock('./wallet', () => ({ getWalletBalance: jest.fn(), getErc20Balance: jest.fn() }));
+jest.mock('./ens', () => ({ resolveEnsDomain: jest.fn() }));
 jest.mock('../../common/accounts', () => ({ fetchStoredChainAccount: jest.fn() }));
 jest.mock('../../common/tokens', () => ({ getTokenByAddress: jest.fn() }));
 jest.mock('./auth', () => ({ fetchPrivateKeyString: jest.fn(), getSignerFromPrivateKey: jest.fn() }));
@@ -32,6 +36,7 @@ const ACCOUNT_ID = '0-mainnet';
 const CHAIN = 'base';
 const WALLET = '0x11a43b91414b2c7083888d8f4e963988ddee12a3';
 const RECIPIENT = '0x93fa28647b06ab40554d6905e4e9d8e8bb24380c';
+const FORWARDER = '0x2222222222222222222222222222222222222222';
 const USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
 const ARBITRUM = 'arbitrum';
 const ARBITRUM_USDC = '0xaf88d065e77c8cC2239327C5EDb3A432268e5831';
@@ -103,10 +108,115 @@ describe('checkTransactionDraft', () => {
     expect(decodeTokenProbe().amount).toBe(0n);
   });
 
-  it('probes a native transfer with zero value whatever the amount', async () => {
+  it('probes a native transfer with one wei whatever the amount', async () => {
     await checkTransactionDraft(CHAIN, { accountId: ACCOUNT_ID, toAddress: RECIPIENT, amount: 123n }, signal);
 
+    expect(lastEstimatedRequest()).toMatchObject({ to: RECIPIENT, value: 1n });
+  });
+
+  it.each([
+    { isAmountExact: undefined, fullFee: FEE * 3n / 2n },
+    { isAmountExact: true, fullFee: FEE },
+  ])('reserves $fullFee for a native transfer that leaves 1.2 fees, isAmountExact: $isAmountExact', async ({
+    isAmountExact, fullFee,
+  }) => {
+    jest.mocked(getWalletBalance).mockResolvedValue(123n + FEE * 6n / 5n);
+
+    const result = await checkTransactionDraft(CHAIN, {
+      accountId: ACCOUNT_ID, toAddress: RECIPIENT, amount: 123n, isAmountExact,
+    }, signal);
+
+    expect(result.error).toBeUndefined();
+    expect(result.explainedFee?.fullFee?.nativeSum).toBe(fullFee);
+  });
+
+  it.each([
+    { amount: 123n },
+    // A form asks with zero before an amount is entered
+    { amount: 0n },
+    { amount: undefined },
+  ])('prices a native transfer of $amount to a contract that reverts a call without value', async ({ amount }) => {
+    const callReverted = Object.assign(new Error('execution reverted'), { code: 'CALL_EXCEPTION' });
+    estimateGas.mockImplementation(({ value }: { value: bigint }) => {
+      return value > 0n ? Promise.resolve(GAS_LIMIT) : Promise.reject(callReverted);
+    });
+
+    const result = await checkTransactionDraft(CHAIN, {
+      accountId: ACCOUNT_ID, toAddress: FORWARDER, amount,
+    }, signal);
+
+    expect(result.error).toBeUndefined();
+    expect(result.explainedFee?.fullFee?.nativeSum).toBe(FEE);
+  });
+
+  it('prices a call that carries data and no coin to a function that accepts none', async () => {
+    const callReverted = Object.assign(new Error('execution reverted'), { code: 'CALL_EXCEPTION' });
+    estimateGas.mockImplementation(({ value }: { value: bigint }) => {
+      return value > 0n ? Promise.reject(callReverted) : Promise.resolve(GAS_LIMIT);
+    });
+
+    const result = await checkTransactionDraft(CHAIN, {
+      accountId: ACCOUNT_ID,
+      toAddress: RECIPIENT,
+      amount: 0n,
+      payload: { type: 'binary', data: new Uint8Array([0xd0, 0x9d, 0xe0, 0x8a]) },
+    }, signal);
+
+    expect(lastEstimatedRequest()).toMatchObject({ to: RECIPIENT, value: 0n, data: '0xd09de08a' });
+    expect(result.error).toBeUndefined();
+    expect(result.explainedFee?.fullFee?.nativeSum).toBe(FEE);
+  });
+
+  it('probes a native transfer from an empty wallet with zero value and reports the shortfall', async () => {
+    const outOfFunds = Object.assign(new Error('EVM error: OutOfFunds'), { code: 'CALL_EXCEPTION' });
+    jest.mocked(getWalletBalance).mockResolvedValue(0n);
+    estimateGas.mockImplementation(({ value }: { value: bigint }) => {
+      return value > 0n ? Promise.reject(outOfFunds) : Promise.resolve(GAS_LIMIT);
+    });
+
+    const result = await checkTransactionDraft(CHAIN, {
+      accountId: ACCOUNT_ID, toAddress: RECIPIENT, amount: 123n,
+    }, signal);
+
     expect(lastEstimatedRequest()).toMatchObject({ to: RECIPIENT, value: 0n });
+    expect(result.error).toBe(ApiTransactionDraftError.InsufficientBalance);
+    expect(result.explainedFee).toBeDefined();
+  });
+
+  it('prices a native transfer anew once the wallet that was empty holds the coin', async () => {
+    const draft = { accountId: ACCOUNT_ID, toAddress: FORWARDER };
+    jest.mocked(getWalletBalance).mockResolvedValueOnce(0n);
+    estimateGas.mockResolvedValueOnce(21_000n).mockResolvedValueOnce(35_000n);
+
+    await checkTransactionDraft(CHAIN, draft);
+    const funded = await checkTransactionDraft(CHAIN, draft);
+
+    expect(funded.explainedFee?.fullFee?.nativeSum).toBe(350_000n);
+  });
+
+  it('prices the transfer to the address of a domain and returns that address to confirm', async () => {
+    jest.mocked(resolveEnsDomain).mockResolvedValue({
+      address: RECIPIENT, domain: 'vitalik.eth', recordChain: 'ethereum',
+    });
+
+    const result = await checkTransactionDraft(CHAIN, {
+      accountId: ACCOUNT_ID, toAddress: 'Vitalik.eth', tokenAddress: USDC, amount: 1_000n,
+    }, signal);
+
+    expect(decodeTokenProbe()).toEqual({ contract: USDC, to: RECIPIENT, amount: 1_000n });
+    expect(result).toMatchObject({
+      resolvedAddress: RECIPIENT, addressName: 'vitalik.eth', domainAddressChain: 'ethereum',
+    });
+    expect(result.error).toBeUndefined();
+  });
+
+  it('reports a domain that does not resolve without pricing a transfer', async () => {
+    jest.mocked(resolveEnsDomain).mockResolvedValue(undefined);
+
+    const result = await checkTransactionDraft(CHAIN, { accountId: ACCOUNT_ID, toAddress: 'nobody.eth' }, signal);
+
+    expect(result).toEqual({ error: ApiCommonError.DomainNotResolved });
+    expect(estimateGas).not.toHaveBeenCalled();
   });
 });
 
@@ -142,6 +252,15 @@ describe('submitGasfullTransfer', () => {
     jest.mocked(getWalletBalance).mockResolvedValue(FEE + 1_000n);
 
     expect(await submitGasfullTransfer(CHAIN, nativeTransfer)).toEqual({ txId: '0xtx', msgHashForCexSwap: '0xtx' });
+  });
+
+  it('does not send to a domain, which could resolve to another address than the confirmed one', async () => {
+    const result = await submitGasfullTransfer(CHAIN, {
+      accountId: ACCOUNT_ID, toAddress: 'vitalik.eth', amount: 1n, noFeeCheck: true,
+    });
+
+    expect(result).toHaveProperty('error');
+    expect(sendTransaction).not.toHaveBeenCalled();
   });
 
   it('refuses before signing when the gas it prices may cost more than maxFee', async () => {

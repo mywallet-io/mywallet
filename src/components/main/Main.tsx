@@ -2,7 +2,7 @@ import React, { memo, requestAfterRender, useEffect, useLayoutEffect, useRef } f
 import { getActions, getGlobal, withGlobal } from '../../global';
 
 import type { ApiStakingState } from '../../api/types';
-import type { NavigationTab, Theme } from '../../global/types';
+import type { AnimationLevel, NavigationTab, Theme } from '../../global/types';
 
 import { IS_EXPLORER } from '../../config';
 import { requestForcedReflow } from '../../lib/fasterdom/fasterdom';
@@ -78,8 +78,6 @@ import styles from './Main.module.scss';
 
 interface OwnProps {
   accountId?: string;
-  /** Whether this is the screen in front, not one that stays rendered under another screen or beside an open section */
-  isActive?: boolean;
 }
 
 type StateProps = {
@@ -101,6 +99,7 @@ type StateProps = {
   isSearchResumed: boolean;
   theme: Theme;
   accentColorIndex?: number;
+  animationLevel: AnimationLevel;
 };
 
 const UPDATE_SWAPS_INTERVAL_NOT_FOCUSED = 15000; // 15 sec
@@ -112,7 +111,6 @@ const TOKEN_DETAILS_PRELOAD_INTERVAL = 60000; // 1 min
 
 function Main({
   accountId,
-  isActive,
   stakingState,
   isTestnet,
   isViewMode,
@@ -131,6 +129,7 @@ function Main({
   isSearchResumed,
   theme,
   accentColorIndex,
+  animationLevel,
 }: OwnProps & StateProps) {
   const {
     openBackupWalletModal,
@@ -176,9 +175,14 @@ function Main({
 
   // Stands over both layouts, so that turning the device leaves the stories open
   const {
-    bannerRef: yearRecapBannerRef, isOpening: isYearRecapOpening, shownYear: shownYearRecapYear,
-    openStories: openYearRecap, renderStories,
-  } = useYearRecapStories(accountId, isActive);
+    bannerRef: yearRecapBannerRef,
+    capsuleRef: yearRecapCapsuleRef,
+    isOpening: isYearRecapOpening,
+    isLongOpening: isYearRecapLongOpening,
+    prepareStories: prepareYearRecap,
+    openStories: openYearRecap,
+    renderStories,
+  } = useYearRecapStories(accountId, animationLevel);
 
   usePreventPinchZoomGesture(isMediaViewerOpen);
 
@@ -287,10 +291,11 @@ function Main({
 
         <div ref={homeBannersRef} className={styles.accountRegion} inert={isAccountInert}>
           <HomeBanners
-            isActive={isActive}
             yearRecapBannerRef={yearRecapBannerRef}
+            yearRecapCapsuleRef={yearRecapCapsuleRef}
             isYearRecapOpening={isYearRecapOpening}
-            shownYearRecapYear={shownYearRecapYear}
+            isYearRecapLongOpening={isYearRecapLongOpening}
+            onYearRecapShow={prepareYearRecap}
             onYearRecapOpen={openYearRecap}
             onHeightChange={handleBannersHeightChange}
           />
@@ -459,6 +464,7 @@ export default memo(
         isSearchResumed: Boolean(global.search?.isResumed),
         theme: global.settings.theme,
         accentColorIndex: selectCurrentAccountSettings(global)?.accentColorIndex,
+        animationLevel: global.settings.animationLevel,
       };
     },
     getIsMainActive,

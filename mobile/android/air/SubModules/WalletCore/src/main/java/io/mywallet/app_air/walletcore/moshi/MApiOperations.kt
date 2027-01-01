@@ -86,15 +86,19 @@ data class MApiOperation(
         val spendBudget: String? = null,
         val deposit: Deposit? = null,
         val withdrawalAmount: String? = null,
-        /** USDC a reduce takes out of its position's margin, before the costs of sending it to the wallet */
+        /** USDC of margin a reduce frees, before the costs of sending it to the wallet */
         val withdrawalRequestedAmount: String? = null,
+        /** USDC a reduce takes off Invested. Orders of older versions lack it. */
+        val reducedCollateral: String? = null,
         val result: Result? = null
     ) {
         @JsonClass(generateAdapter = true)
         data class Result(
             val orderId: Long? = null,
             /** Filled less than it asked for, so its trade alone tells what it did */
-            val isPartialFill: Boolean = false
+            val isPartialFill: Boolean = false,
+            /** In units of the asset */
+            val filledSize: String? = null
         )
 
         @JsonClass(generateAdapter = true)

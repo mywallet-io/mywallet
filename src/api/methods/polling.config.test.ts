@@ -172,6 +172,11 @@ jest.mock('./preload', () => ({
   resolveDataPreloadPromise: jest.fn(),
 }));
 
+// Loading the module takes longer than the time limit of a test on a busy runner
+beforeAll(async () => {
+  await import('./polling');
+}, 30_000);
+
 describe('Perps catalogue polling', () => {
   beforeEach(() => {
     jest.useFakeTimers();
@@ -1191,6 +1196,7 @@ describe('backend config polling', () => {
             { toAmount: 'bad' }, { status: 'pending' }, { isCanceled: true }, { shouldHide: true },
             { fromAddress: other }, { to: 'ethereum:native' }, { perpsDeposit: { activityId: '1' } },
             { layerzero: { quoteId: '3', status: 'FAILED' } },
+            { route: { operationId: '1', revision: 1, state: 'completed', toAmount: '1', hops: [] } },
             { lifi: { outcome: 'partial', quotedTo: token, quotedToAmount: '1' } },
             { cex: { status: 'finished', payinAddress: 'provider', payoutAddress: other, transactionId: '3' } },
           ];

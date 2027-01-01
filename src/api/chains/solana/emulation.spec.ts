@@ -117,6 +117,16 @@ function closeAttackerTokenAccount(refundTo: Address): Instruction {
   };
 }
 
+function batch(...children: Instruction[]): Instruction {
+  return {
+    programAddress: SOLANA_PROGRAM_IDS.token[0] as Address,
+    accounts: children.flatMap(({ accounts }) => accounts!),
+    data: new Uint8Array([255, ...children.flatMap(({ accounts, data }) => (
+      [accounts!.length, data!.length, ...data!]
+    ))]),
+  };
+}
+
 function setUserTokenAccountOwner(account: Address, newOwner: Address): Instruction {
   const ACCOUNT_OWNER_AUTHORITY = 2;
 
@@ -934,7 +944,7 @@ describe('parseTransactionForPreview', () => {
       return simulation;
     }
 
-    function expectedTokenPreview(rawTx: string, isIncoming = false) {
+    function expectedTokenPreview(rawTx: string, isIncoming = false, counterparty = ATTACKER) {
       return {
         transfers: [{ chain: 'solana', toAddress: '', amount: 0n, rawPayload: rawTx,
           isUnknown: false, isDangerous: false,
@@ -942,9 +952,9 @@ describe('parseTransactionForPreview', () => {
         emulation: {
           networkFee: 5000n, received: 0n, traceOutputs: [], realFee: 5000n,
           activities: [{ id: '0', kind: 'transaction', timestamp: 0, comment: undefined,
-            fromAddress: isIncoming ? ATTACKER : USER, toAddress: isIncoming ? USER : ATTACKER,
+            fromAddress: isIncoming ? counterparty : USER, toAddress: isIncoming ? USER : counterparty,
             amount: isIncoming ? 100n : -100n, tokenId: SOLANA_USDC_MAINNET.tokenId,
-            isIncoming, normalizedAddress: ATTACKER, fee: 5000n, status: 'completed', metadata: {} }],
+            isIncoming, normalizedAddress: counterparty, fee: 5000n, status: 'completed', metadata: {} }],
         },
       };
     }
@@ -1010,6 +1020,125 @@ describe('parseTransactionForPreview', () => {
         params: [rawTx, { encoding: 'base64', replaceRecentBlockhash: true, innerInstructions: true,
           accounts: { addresses: [USER_TOKEN_ACCOUNT], encoding: 'jsonParsed' } }],
       });
+    });
+
+    describe('Token Program batch', () => {
+      const approval = tokenInstruction(4, [USER_TOKEN_ACCOUNT, ATTACKER, USER]);
+      const revocation = { ...tokenInstruction(5, [USER_TOKEN_ACCOUNT, USER]), data: new Uint8Array([5]) };
+
+      it.each([
+        { name: 'an approval', instruction: batch(approval) },
+        { name: 'an approval after a transfer', instruction: batch(transferToken(), approval) },
+        { name: 'an account owner change', instruction: batch(tokenInstruction(6, [USER_TOKEN_ACCOUNT, USER], 2)) },
+        { name: 'a length past the end of the data', instruction: {
+          ...batch(approval), data: new Uint8Array([255, 3, 200, 4]),
+        } },
+        { name: 'more accounts than the instruction has', instruction: {
+          ...batch(approval), data: new Uint8Array([255, 9, 1, 5]),
+        } },
+        { name: 'another batch', instruction: batch(batch(approval)) },
+      ])('warns about a batch with $name', async ({ instruction }) => {
+        const rawTx = buildRawTx([transferToken(), instruction]);
+        mockCpi(rawTx, []);
+
+        const { transfers, emulation } = await parseTransactionForPreview(rawTx, USER, 'mainnet');
+
+        expect(emulation).toBeUndefined();
+        expect(transfers).toEqual([expect.objectContaining({ rawPayload: rawTx, isUnknown: true })]);
+      });
+
+      it.each([
+        { name: 'an approval', info: { instructions: [{ type: 'approve', info: {
+          source: USER_TOKEN_ACCOUNT, delegate: ATTACKER, owner: USER, amount: '100',
+        } }] } },
+        { name: 'no readable instructions', info: {} },
+      ])('warns about a batch CPI with $name', async ({ info }) => {
+        const rawTx = buildRawTx([unknownInstruction]);
+        mockCpi(rawTx, [tokenCpi('batch', info)]);
+
+        const { transfers, emulation } = await parseTransactionForPreview(rawTx, USER, 'mainnet');
+
+        expect(emulation).toBeUndefined();
+        expect(transfers).toEqual([expect.objectContaining({ rawPayload: rawTx, isUnknown: true })]);
+      });
+
+      it.each([
+        { name: 'a transfer', instruction: batch(transferToken()) },
+        { name: 'an approval it revokes', instruction: batch(approval, transferToken(), revocation) },
+      ])('preserves a batch with $name', async ({ instruction }) => {
+        const rawTx = buildRawTx([instruction]);
+        mockCpi(rawTx, [], { approvalLookup: getApprovalSimulation });
+
+        const result = await parseTransactionForPreview(rawTx, USER, 'mainnet');
+
+        expect(result).toEqual(expectedTokenPreview(rawTx));
+      });
+    });
+
+    it.each([
+      { name: 'lamports unwrapped to another address', destination: ATTACKER, isHidden: true },
+      { name: 'lamports unwrapped to the user', destination: USER, isHidden: false },
+    ])('handles $name', async ({ destination, isHidden }) => {
+      const rawTx = buildRawTx([transferToken(), tokenInstruction(45, [USER_TOKEN_ACCOUNT, destination, USER])]);
+      const cpiTx = buildRawTx([transferToken(), unknownInstruction]);
+      const info = { source: USER_TOKEN_ACCOUNT, destination, authority: USER };
+
+      for (const [tx, cpi] of [[rawTx, []], [cpiTx, [tokenCpi('unwrapLamports', info)]]] as const) {
+        mockCpi(tx, [...cpi]);
+        const result = await parseTransactionForPreview(tx, USER, 'mainnet');
+
+        expect(result.transfers[0].isUnknown ?? false).toBe(isHidden);
+        expect(result.emulation === undefined).toBe(isHidden);
+      }
+    });
+
+    it.each([
+      { name: 'token metadata with another update authority', type: 'initializeTokenMetadata', info: {
+        metadata: MINT, updateAuthority: ATTACKER, mint: MINT, mintAuthority: USER,
+      } },
+      { name: 'an unknown initializer', type: 'initializeSomethingNew', info: { authority: USER } },
+      { name: 'an unknown instruction without details', type: 'somethingNew', info: undefined },
+      { name: 'an instruction without a type', type: undefined, info: { authority: USER } },
+    ])('warns about a CPI with $name', async ({ type, info }) => {
+      const rawTx = buildRawTx([transferToken(), unknownInstruction]);
+      mockCpi(rawTx, [tokenCpi(type as any, info as any)]);
+
+      const { transfers, emulation } = await parseTransactionForPreview(rawTx, USER, 'mainnet');
+
+      expect(emulation).toBeUndefined();
+      expect(transfers).toEqual([expect.objectContaining({ rawPayload: rawTx, isUnknown: true })]);
+    });
+
+    it('preserves a preview next to the initialization of a token account of the user', async () => {
+      const rawTx = buildRawTx([
+        tokenInstruction(1, [USER_TOKEN_ACCOUNT, MINT, USER]), transferToken(), unknownInstruction,
+      ]);
+      mockCpi(rawTx, [
+        tokenCpi('initializeAccount3', { account: USER_TOKEN_ACCOUNT, mint: MINT, owner: USER }),
+        tokenCpi('batch', { instructions: [
+          { type: 'transfer', info: {
+            source: USER_TOKEN_ACCOUNT, destination: ATTACKER, authority: USER, amount: '1',
+          } },
+          { type: 'syncNative', info: { account: USER_TOKEN_ACCOUNT } },
+        ] }),
+      ]);
+
+      const result = await parseTransactionForPreview(rawTx, USER, 'mainnet');
+
+      expect(result).toEqual(expectedTokenPreview(rawTx));
+    });
+
+    it.each([false, true])('warns about an unknown token instruction of the user (CPI: %s)', async (isCpi) => {
+      const unknownTokenInstruction = {
+        ...tokenInstruction(4, [USER_TOKEN_ACCOUNT, ATTACKER, USER]), data: new Uint8Array([200]),
+      };
+      const rawTx = buildRawTx(isCpi ? [unknownInstruction] : [transferToken(), unknownTokenInstruction]);
+      mockCpi(rawTx, isCpi ? [tokenCpi('somethingNew', { source: USER_TOKEN_ACCOUNT, authority: USER })] : []);
+
+      const { transfers, emulation } = await parseTransactionForPreview(rawTx, USER, 'mainnet');
+
+      expect(emulation).toBeUndefined();
+      expect(transfers).toEqual([expect.objectContaining({ rawPayload: rawTx, isUnknown: true })]);
     });
 
     it.each([
@@ -1174,7 +1303,8 @@ describe('parseTransactionForPreview', () => {
 
         const result = await parseTransactionForPreview(rawTx, USER, 'mainnet');
 
-        expect(result).toEqual(expectedTokenPreview(rawTx, true));
+        // A mint has no sender, so the preview names the transaction initiator
+        expect(result).toEqual(expectedTokenPreview(rawTx, true, USER));
         expect(fetchJson).toHaveBeenCalledTimes(1);
       });
     });
@@ -1513,21 +1643,28 @@ describe('parseTransactionForPreview', () => {
     ]);
     const fee = 5000;
     const startBalance = 20 * Number(LAMPORTS_PER_SOL);
+    const sentSol = 10 * Number(LAMPORTS_PER_SOL);
+    const keys = getAccountKeys(rawTx);
+    const userAccount = { accountIndex: keys.indexOf(USER_TOKEN_ACCOUNT), mint: MINT, owner: USER };
+    const recipientAccount = { accountIndex: keys.indexOf(ATTACKER_TOKEN_ACCOUNT), mint: MINT, owner: DECOY };
 
     jest.mocked(fetchJson).mockResolvedValue({
       result: {
         value: {
           innerInstructions: [],
           fee,
-          preBalances: [startBalance],
-          postBalances: [startBalance - 10 * Number(LAMPORTS_PER_SOL) - fee],
+          preBalances: keys.map((key) => (key === USER ? startBalance : 0)),
+          postBalances: keys.map((key) => {
+            if (key === USER) return startBalance - sentSol - fee;
+            return key === ATTACKER ? sentSol : 0;
+          }),
           preTokenBalances: [
-            { accountIndex: 1, mint: MINT, owner: USER, uiTokenAmount: { amount: '1000' } },
-            { accountIndex: 2, mint: MINT, owner: ATTACKER, uiTokenAmount: { amount: '0' } },
+            { ...userAccount, uiTokenAmount: { amount: '1000' } },
+            { ...recipientAccount, uiTokenAmount: { amount: '0' } },
           ],
           postTokenBalances: [
-            { accountIndex: 1, mint: MINT, owner: USER, uiTokenAmount: { amount: '900' } },
-            { accountIndex: 2, mint: MINT, owner: ATTACKER, uiTokenAmount: { amount: '100' } },
+            { ...userAccount, uiTokenAmount: { amount: '900' } },
+            { ...recipientAccount, uiTokenAmount: { amount: '100' } },
           ],
         },
       },
@@ -1538,8 +1675,8 @@ describe('parseTransactionForPreview', () => {
 
     expect(activities).toHaveLength(2);
     expect(activities).toEqual(expect.arrayContaining([
-      expect.objectContaining({ tokenId: buildTokenId('solana', MINT), amount: -100n }),
-      expect.objectContaining({ tokenId: SOLANA.tokenId, amount: -10n * LAMPORTS_PER_SOL }),
+      expect.objectContaining({ tokenId: buildTokenId('solana', MINT), amount: -100n, toAddress: DECOY }),
+      expect.objectContaining({ tokenId: SOLANA.tokenId, amount: -10n * LAMPORTS_PER_SOL, toAddress: ATTACKER }),
     ]));
     expect(emulation?.realFee).toBe(BigInt(fee));
     expect(new Set(activities.map(({ id }) => id)).size).toBe(activities.length);
@@ -1552,10 +1689,11 @@ describe('parseTransactionForPreview', () => {
 
     function mockOpenedAccount(
       rawTx: string,
-      { payer, userSpent, fundings = [{ index: 0, source: payer }] }: {
+      { payer, userSpent, fundings = [{ index: 0, source: payer }], extraInner = [] }: {
         payer: Address;
         userSpent: number;
         fundings?: { index: number; source: Address }[];
+        extraInner?: unknown[];
       },
     ) {
       const keys = getAccountKeys(rawTx);
@@ -1581,7 +1719,7 @@ describe('parseTransactionForPreview', () => {
               { accountIndex: userTokenIndex, mint: MINT, owner: USER, uiTokenAmount: { amount: '900' } },
               { accountIndex: openedIndex, mint: MINT, owner: ATTACKER, uiTokenAmount: { amount: '100' } },
             ],
-            innerInstructions: fundings.map(({ index, source }) => ({
+            innerInstructions: [...fundings.map(({ index, source }) => ({
               index,
               instructions: [{
                 parsed: {
@@ -1592,7 +1730,7 @@ describe('parseTransactionForPreview', () => {
                 programId: SOLANA_PROGRAM_IDS.system[0],
                 stackHeight: 2,
               }],
-            })),
+            })), ...extraInner],
           },
         },
       });
@@ -1627,10 +1765,16 @@ describe('parseTransactionForPreview', () => {
       expect(emulation?.realFee).toBe(BigInt(fee));
     });
 
-    it('keeps SOL as a transfer when the account the user opened is closed and reopened by the dapp', async () => {
+    it.each([
+      { name: 'directly', close: closeAttackerTokenAccount(USER) },
+      { name: 'in a batch', close: batch(closeAttackerTokenAccount(USER)) },
+      { name: 'in a batch CPI', close: { programAddress: makeAddress(13), data: new Uint8Array([1]) }, isCpi: true },
+    ])('keeps SOL as a transfer when the account the user opened is closed $name and reopened by the dapp', async ({
+      close, isCpi,
+    }) => {
       const rawTx = buildRawTx([
         openAttackerTokenAccount(USER),
-        closeAttackerTokenAccount(USER),
+        close,
         openAttackerTokenAccount(ATTACKER),
         transferToken(),
         transferSol(ATTACKER, BigInt(rent)),
@@ -1639,6 +1783,14 @@ describe('parseTransactionForPreview', () => {
         payer: USER,
         userSpent: rent,
         fundings: [{ index: 0, source: USER }, { index: 2, source: ATTACKER }],
+        extraInner: isCpi ? [{ index: 1, instructions: [{
+          parsed: { type: 'batch', info: { instructions: [
+            { type: 'closeAccount', info: { account: ATTACKER_TOKEN_ACCOUNT, destination: USER, owner: ATTACKER } },
+          ] } },
+          program: 'spl-token',
+          programId: SOLANA_PROGRAM_IDS.token[0],
+          stackHeight: 2,
+        }] }] : [],
       });
 
       const { emulation } = await parseTransactionForPreview(rawTx, USER, 'mainnet');
@@ -1744,7 +1896,7 @@ describe('parseTransactionForPreview', () => {
       const { emulation } = await parseTransactionForPreview(rawTx, USER, 'mainnet');
 
       expect(getTransactionActivities(emulation)).toEqual([
-        expect.objectContaining({ tokenId: SOLANA.tokenId, amount: -(wrapped - rent) }),
+        expect.objectContaining({ tokenId: SOLANA.tokenId, amount: -wrapped, toAddress: ATTACKER }),
       ]);
     });
 

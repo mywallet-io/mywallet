@@ -5,6 +5,7 @@ import {
   add3, addScaled3, clamp, cross3, dot3, getDistance3, getLength3, mix, mix3, normalize3, scale3, smoothstep, subtract3,
 } from './math';
 import { buildMesh } from './mesh';
+import { giveWay, mapInSlices } from './slices';
 
 /** Takes how far up a slope a place is, from 0 where the slope is the widest to 1, and its angle around the y axis */
 type Slope = (share: number, angle: number) => Vec3;
@@ -120,9 +121,10 @@ const FULL_TURN = 2 * Math.PI;
  *
  * A normal is longer than 1 and carries what the shader paints a needle with: see `needles.vert`.
  */
-export function createNeedles(options: NeedlesOptions) {
+export async function createNeedles(options: NeedlesOptions) {
+  await giveWay();
   const bed = new NeedleBed(options);
-  bed.grow();
+  await bed.grow();
 
   return bed.build();
 }
@@ -160,7 +162,7 @@ class NeedleBed {
     }
   }
 
-  grow() {
+  async grow() {
     const { boughCount, twigLength, getOverhang, getLean } = this.options;
     const length = this.size[2];
     const tips = 0.8 * length;
@@ -182,6 +184,7 @@ class NeedleBed {
     // The hem, each layer of it a little shorter than the one over it
     const hemCount = countTwigs(0, 1);
     for (let layer = 0; layer < 3; layer++) {
+      await giveWay();
       for (let number = 0; number < hemCount; number++) {
         const angle = getTwigAngle(number, hemCount, layer === 1 ? 0.5 : 0);
         const end = 0.04 * twigLength * this.getRandom() - getOverhang(angle) + 0.35 * length * layer;
@@ -204,6 +207,7 @@ class NeedleBed {
     const last = this.whole + 0.2 * twigLength + getOverhang(0);
     const rowCount = Math.max(1, Math.round((last - first) / step));
     for (let row = 0; row <= rowCount; row++) {
+      await giveWay();
       const distance = mix(first, last, row / rowCount);
       // As many as fit around where they are the widest, which is nearer to their ends at the top
       const count = countTwigs(
@@ -231,8 +235,8 @@ class NeedleBed {
     }
   }
 
-  build() {
-    const cover = this.createCover();
+  async build() {
+    const cover = await this.createCover();
     let vertexCount = 0;
     let indexCount = 0;
     for (const { isDeep } of this.needles) {
@@ -242,7 +246,10 @@ class NeedleBed {
       indexCount += (sides - 1) * (6 * (rings - 1) + 3);
     }
     const vertices = new Float32Array(vertexCount * NUMBERS_PER_VERTEX);
-    const indices = new Uint32Array(indexCount);
+    // After the needles as they are, the same ones without the relief across them, which is enough for their shadows
+    const flatCount = this.needles.reduce((sum, { isDeep }) => sum + (isDeep ? 9 : 15), 0);
+    const indices = new Uint32Array(indexCount + flatCount);
+    let flatIndex = indexCount;
     let vertex = 0;
     let index = 0;
 
@@ -253,6 +260,14 @@ class NeedleBed {
 
       const sides = section.length;
       const tip = vertex + outline.length * sides;
+      let right = vertex;
+      for (; right + sides < tip; right += sides) {
+        const left = right + sides - 1;
+        indices.set([left, right, left + sides, right, right + sides, left + sides], flatIndex);
+        flatIndex += 6;
+      }
+      indices.set([right + sides - 1, right, tip], flatIndex);
+      flatIndex += 3;
       for (let side = 0; side < sides - 1; side++) {
         let a = vertex + side + 1;
         let b = vertex + side;
@@ -271,14 +286,18 @@ class NeedleBed {
       vertex = tip + 1;
     };
 
-    const sectors = this.splitIntoSectors().map((needles): MeshPart => {
+    const sectors = await mapInSlices(this.splitIntoSectors(), (needles): MeshPart => {
       const start = index;
       needles.forEach(writeNeedle);
 
       return { start, count: index - start };
     });
 
-    return buildMesh(vertices, indices, sectors);
+    return {
+      ...buildMesh(vertices, indices, sectors),
+      count: indexCount,
+      levels: [{ start: indexCount, count: flatCount, shift: this.size[1] / 2 }],
+    };
   }
 
   private splitIntoSectors() {
@@ -518,9 +537,10 @@ class NeedleBed {
   }
 
   /** How high the needles stand over each cell of the slope */
-  private createCover() {
+  private async createCover() {
     const cover = this.createMap(4 * this.size[2]);
     for (const needle of this.needles) {
+      await giveWay();
       const steps = Math.floor(needle.length / cover.cell) + 1;
       for (let step = 0; step <= steps; step++) {
         const along = step / steps;

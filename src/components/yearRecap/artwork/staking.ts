@@ -13,10 +13,14 @@ import { add3 } from '../glass/math';
 import { GlassCounter } from '../glass/numbers';
 import { createRimmedCoin, createSlab, createStar } from '../glass/plates';
 import { createPose } from '../glass/pose';
+import { giveWay } from '../glass/slices';
 import { createSnowbank } from '../glass/snowbank';
 import { SURFACES, TINTS } from '../glass/surfaces';
-import { addTurned } from '../glass/turntable';
-import { createFirTree, TREE_PITCH, TRUNK_LENGTH } from './firTree';
+import { createTurnPose } from '../glass/turntable';
+import { inWorkshop } from '../glass/workshop';
+import {
+  createFirTree, makeFirTreeParts, TREE_PITCH, TRUNK_LENGTH,
+} from './firTree';
 import { createBow } from './present';
 
 interface StakingOptions {
@@ -83,18 +87,26 @@ const BOX_SIZE: Vec3 = [1, 0.86, 1];
 const RIBBON_SIZE: Vec3 = [0.19, 0.89, 1.03];
 const BOW_SIZE = 0.92;
 
+const makeParts = inWorkshop('staking', async () => ({
+  tree: await makeFirTreeParts(),
+  bank: await createSnowbank(BANK),
+  star: createStar(),
+  stackCoin: createRimmedCoin(),
+  box: createSlab(BOX_SIZE, 0.12, 0.12),
+  ribbon: createSlab(RIBBON_SIZE, 0.05, 0.05),
+  bow: createBow(),
+}));
+
 /** The year's rewards under a Christmas tree, which stands in the snow among coins and gifts and is hung with them */
-export function createStakingArtwork(typesetter: GlassTypesetter, {
+export async function createStakingArtwork(typesetter: GlassTypesetter, {
   title, amount, format, unit, logo,
-}: StakingOptions): GlassArtwork {
+}: StakingOptions): Promise<GlassArtwork> {
   const rim = logo && getEdgeTint(logo);
-  const tree = createFirTree(typesetter, rim && { picture: logo, rim });
-  const bank = createSnowbank(BANK);
-  const star = createStar();
-  const stackCoin = createRimmedCoin();
-  const box = createSlab(BOX_SIZE, 0.12, 0.12);
-  const ribbon = createSlab(RIBBON_SIZE, 0.05, 0.05);
-  const bow = createBow();
+  const {
+    tree: treeParts, bank, star, stackCoin, box, ribbon, bow,
+  } = await makeParts();
+  const tree = createFirTree(treeParts, typesetter, rim && { picture: logo, rim });
+  await giveWay();
   const number = new GlassCounter(typesetter, {
     title, value: amount, isAmount: true, unit, format,
   });
@@ -111,7 +123,7 @@ export function createStakingArtwork(typesetter: GlassTypesetter, {
     frame.addBodies({
       mesh: star,
       pose: createPose(place, {
-        yaw: 14 * moment.sway(5) + 120 * (1 - growth), roll: 5, scale: STAR_RADIUS * growth,
+        yaw: 120 * (1 - growth), roll: 5, scale: STAR_RADIUS * growth,
       }),
       tint: TINTS.brass,
       surface: SURFACES.brass,
@@ -173,12 +185,10 @@ export function createStakingArtwork(typesetter: GlassTypesetter, {
         surface: SURFACES.snow,
       });
       addStacks(scene, ground, moment);
-      const top = tree.addTo(scene, moment, createPose(TREE_PLACE, {
-        pitch: TREE_PITCH, roll: 1.2 * moment.sway(5.6),
-      }));
+      const top = tree.addTo(scene, moment, TREE_POSE);
       addGifts(scene, ground, moment);
       addStar(scene, top, moment);
-      addTurned(frame, scene, moment.turn, TREE_POSE);
+      frame.addScene(scene, createTurnPose(TREE_POSE, moment.turn));
       addSnowfall(frame, moment, board.screen);
       number.addTo(frame, moment, board);
 

@@ -148,23 +148,6 @@
   padding-inline-start: 0.5rem;
 }
 
-.unitRow {
-  display: flex;
-  gap: 0.5rem;
-  align-items: center;
-  max-width: 100%;
-}
-
-.networkName {
-  flex-shrink: 0;
-
-  font-size: 0.9375rem;
-  font-weight: 600;
-  line-height: 1.25rem;
-  color: var(--color-gray-2);
-  white-space: nowrap;
-}
-
 .unitChip {
   cursor: var(--custom-cursor, pointer);
 
@@ -172,7 +155,6 @@
   gap: 0.25rem;
   align-items: center;
 
-  min-width: 0;
   max-width: 100%;
   padding: 0.1875rem 0.5rem;
   border: none;
@@ -474,30 +456,6 @@
   font-weight: 600;
   line-height: 1.25rem;
   color: var(--color-gray-2);
-}
-
-.counterFigures {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  min-width: 0;
-}
-
-.counterPayment {
-  display: flex;
-  gap: 0.25rem;
-  align-items: center;
-  max-width: 100%;
-}
-
-.counterFee {
-  font-size: 0.75rem;
-  line-height: 1rem;
-  white-space: nowrap;
-}
-
-.counterFeeError {
-  color: var(--color-red);
 }
 
 .counterAmount {

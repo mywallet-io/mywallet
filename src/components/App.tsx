@@ -68,6 +68,7 @@ import ElectronHeader from './electron/ElectronHeader';
 import Explore from './explore/Explore';
 import Futures from './futures/LazyFutures';
 import FuturesModals from './futures/LazyModals';
+import TotalBalancePerpsReader from './futures/TotalBalancePerpsReader';
 import LedgerModal from './ledger/LedgerModal';
 import Main from './main/Main';
 import BackupModal from './main/modals/BackupModal';
@@ -215,12 +216,6 @@ function App({
     isPortrait,
     appState,
   });
-  // The landscape layout opens a section beside Home, in Home's own slide, so the slide alone does not tell whether
-  // Home is the screen in front
-  const isSectionOpen = Boolean(
-    areSettingsOpen || isAgentOpen || isNewsOpen || isExploreOpen || isMarketOpen || isFuturesOpen || isAddonOpen
-    || isPortfolioOpen || currentTokenId || isContentListOpen,
-  );
   const withBottomBar = isPortrait && (!IS_EXPLORER || isAppReady) && APP_STATES_WITH_BOTTOM_BAR.has(renderingKey);
   // Explorer shows its toolbar with the bottom bar, once the wallet it shows is ready
   const hasPortraitToolbar = isPortrait && (!IS_EXPLORER || isAppReady);
@@ -341,7 +336,7 @@ function App({
             className={styles.mainTab}
             slideClassName={slideFullClassName}
           >
-            <Main key={mainKey} accountId={accountId} isActive={isActive && !isSectionOpen} />
+            <Main key={mainKey} accountId={accountId} />
           </Transition>
         );
       }
@@ -427,6 +422,7 @@ function App({
           <TransferModal />
           <SwapModal />
           {isFuturesEnabled && <FuturesModals />}
+          <TotalBalancePerpsReader />
           {isAddonEnabled && AddonOverlays && <AddonOverlays />}
           <MintCardModal />
           <CustomizeWalletModal isOpen={isCustomizeWalletModalOpen} />

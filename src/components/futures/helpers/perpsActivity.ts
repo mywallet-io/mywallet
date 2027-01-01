@@ -157,7 +157,7 @@ export function buildPositionChartAnnotations(
       key,
       time: fill.time / SECOND,
       price: Number(fill.px),
-      ...getChartMarkerAppearance(fill),
+      tone: getChartMarkerTone(fill),
     }));
 
   const { entryPx, liquidationPx } = position.raw;
@@ -247,7 +247,7 @@ export function readActivityLeverage(
 
 // The history keeps the size as the backend writes it, and the SDK writes the size of the position on its own, so the
 // same size may come as `0.20` and `0.2`
-function isPositionSizeEqual(positionSize: string, fillSize?: string) {
+export function isPositionSizeEqual(positionSize: string, fillSize?: string) {
   return isPerpsNumber(fillSize) && Big(fillSize).abs().eq(positionSize);
 }
 
@@ -343,11 +343,8 @@ function isEntryPrice(price?: string, entryPrice?: string) {
     );
 }
 
-function getChartMarkerAppearance({
-  eventKind, isPartialLiquidation, positionSide,
-}: ApiPerpsFill): Pick<PlotMarker, 'icon' | 'tone'> {
-  if (eventKind === 'liquidated' || isPartialLiquidation) return { icon: 'icon-exclamation', tone: 'negative' };
+function getChartMarkerTone({ eventKind, isPartialLiquidation, positionSide }: ApiPerpsFill): PlotMarker['tone'] {
+  if (eventKind === 'liquidated' || isPartialLiquidation) return 'negative';
 
-  const isBuy = (eventKind === 'opened' || eventKind === 'increased') === (positionSide === 'long');
-  return isBuy ? { icon: 'icon-trend-up', tone: 'positive' } : { icon: 'icon-trend-down', tone: 'negative' };
+  return (eventKind === 'opened' || eventKind === 'increased') === (positionSide === 'long') ? 'positive' : 'negative';
 }

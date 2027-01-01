@@ -91,6 +91,13 @@ data class MApiSwapEstimateRequest(
 )
 
 @JsonClass(generateAdapter = true)
+data class MApiSwapEstimateStartRequest(val from: String?, val to: String?)
+
+/** [isAvailable] is null when a token was missing or the backend cannot tell. */
+@JsonClass(generateAdapter = true)
+data class MApiSwapEstimateStartResponse(val isAvailable: Boolean? = null)
+
+@JsonClass(generateAdapter = true)
 data class MApiSwapHint(
     val type: String? = null,
     val token: String? = null,
@@ -156,6 +163,8 @@ data class MApiSwapEstimateResponse(
     val ourFee: String?,
     val ourFeePercent: Double?,
     val impact: Double,
+    /** The venue values the output above the input, so `impact` is how far the rate is above the market */
+    val isRateAboveMarket: Boolean? = null,
     val dexLabel: MApiSwapDexLabel?,
     val dexRouterLabel: String? = null,
     val dieselStatus: MDieselStatus?,
@@ -204,6 +213,8 @@ data class MApiSwapBuildRequest(
         /** Built from the confirmed quote: the SDK refuses a build whose values differ from it. */
         fun fromEstimate(
             dex: MApiSwapEstimateResponse,
+            from: String,
+            to: String,
             fromAddress: String,
             historyAddress: String?,
             toAddress: String?,
@@ -213,7 +224,7 @@ data class MApiSwapBuildRequest(
             swapMode: MApiSwapMode
         ) = MApiSwapBuildRequest(
             dexLabel = dex.dexLabel?.name?.lowercase(),
-            from = dex.from,
+            from = from,
             fromAddress = fromAddress,
             historyAddress = historyAddress,
             toAddress = toAddress,
@@ -222,7 +233,7 @@ data class MApiSwapBuildRequest(
             shouldTryDiesel = shouldTryDiesel,
             slippage = slippage,
             swapFee = dex.swapFee,
-            to = dex.to,
+            to = to,
             toAmount = dex.toAmount,
             toMinAmount = dex.toMinAmount,
             ourFee = dex.ourFee,

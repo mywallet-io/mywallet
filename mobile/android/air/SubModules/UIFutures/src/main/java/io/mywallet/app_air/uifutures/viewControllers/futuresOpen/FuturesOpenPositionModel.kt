@@ -16,6 +16,7 @@ import io.mywallet.app_air.uifutures.viewControllers.futuresAmount.toFuturesDoll
 import io.mywallet.app_air.uifutures.viewControllers.futuresAmount.toFuturesInput
 import io.mywallet.app_air.uifutures.viewControllers.futuresEdit.FUTURES_FUNDING_ERRORS
 import io.mywallet.app_air.uifutures.viewControllers.futuresEdit.FuturesQuoteResult
+import io.mywallet.app_air.uifutures.viewControllers.futuresEdit.asPaidIn
 import io.mywallet.app_air.uifutures.viewControllers.futuresEdit.balance
 import io.mywallet.app_air.uifutures.viewControllers.futuresEdit.findLargerThanUsdc
 import io.mywallet.app_air.uifutures.viewControllers.futuresEdit.formText
@@ -27,6 +28,7 @@ import io.mywallet.app_air.uifutures.viewControllers.futuresEdit.isArbitrumUsdc
 import io.mywallet.app_air.uifutures.viewControllers.futuresEdit.notEnoughText
 import io.mywallet.app_air.uifutures.viewControllers.futuresEdit.toFundsHint
 import io.mywallet.app_air.uifutures.viewControllers.futuresEdit.toFuturesPayment
+import io.mywallet.app_air.uifutures.viewControllers.futuresEdit.withRoutePriceOf
 import io.mywallet.app_air.uiswap.screens.tokenTrade.TokenTradeAmountInput
 import io.mywallet.app_air.walletbasecontext.localization.LocaleController
 import io.mywallet.app_air.walletcore.models.MToken
@@ -243,6 +245,7 @@ class FuturesOpenPositionModel(
     override fun setDepositAssets(assets: List<MApiPerpsDepositAsset>) {
         val isFirstCatalogue = depositAssets.isEmpty()
         depositAssets = assets.filter { it.priceUsd > 0 }
+        selectedDeposit = selectedDeposit?.withRoutePriceOf(depositAssets)
         if (!isFirstCatalogue) return
         // A retried order pays as it did
         val prefilledTokenId = prefilledDepositTokenId
@@ -262,10 +265,11 @@ class FuturesOpenPositionModel(
     /** Fills the form in as a retried order asked: its budget, leverage and funding source */
     fun prefill(prefill: FuturesOrderPrefill) {
         prefill.leverage?.let(::setLeverage)
-        setUsdInput(BigDecimal.valueOf(prefill.margin))
+        prefill.margin?.let { setUsdInput(BigDecimal.valueOf(it)) }
         prefilledDepositTokenId = prefill.depositTokenId
         isFundedFromBalance = prefill.isFromBalance
         hasChosenFunding = prefill.isFromBalance || prefill.depositTokenId != null
+        prefill.deposit?.let(::selectDeposit)
     }
 
     /**
@@ -303,13 +307,14 @@ class FuturesOpenPositionModel(
             if (result.error != null) return null
             val quote = currentEstimate ?: return LocaleController.getString("Invalid amount")
             val payment = quote.openPayment ?: return LocaleController.getString("Invalid amount")
-            val available = if (payment.fee != null && selectedDeposit != null) {
+            val paysInToken = payment.fee != null || quote.route != null
+            val available = if (paysInToken && selectedDeposit != null) {
                 selectedDeposit?.balance(accountId)
             } else {
                 availableBudget
             }
-            val required = if (payment.fee != null) {
-                payment.amount.toBigDecimalOrNull()
+            val required = if (paysInToken) {
+                (quote.route?.amountIn ?: payment.amount).toBigDecimalOrNull()
                     ?: return LocaleController.getString("Invalid amount")
             } else {
                 marginUsd
@@ -355,7 +360,10 @@ class FuturesOpenPositionModel(
     override val quoteErrorBuyToken: MToken?
         get() = currentResult?.getDepositBuyToken(selectedDeposit, accountId)
 
-    internal val hasDepositShortfall: Boolean
+    override val isHeldByFunds: Boolean
+        get() = estimate?.funding != null || hasDepositShortfall
+
+    private val hasDepositShortfall: Boolean
         get() = currentResult?.isDepositShortfall == true
 
     override val quickChanges = listOf(25, 50, 100)
@@ -446,7 +454,10 @@ class FuturesOpenPositionModel(
     }
 
     fun setEstimate(key: EstimateKey, estimate: FuturesQuoteResult, fromReview: Boolean = false) {
-        if (key != currentKey) return
+        val isCurrent = key == currentKey
+        selectedDeposit = selectedDeposit?.asPaidIn(estimate.quote)
+        depositAssets = depositAssets.map { it.asPaidIn(estimate.quote) }
+        if (!isCurrent) return
         // A price refresh cannot clear a shortfall confirmed for this draft and balance.
         if (!fromReview && key == estimateKey) {
             blockedFee?.let { (tokenId, balance) ->
@@ -462,7 +473,7 @@ class FuturesOpenPositionModel(
         } else {
             estimate
         }
-        estimateKey = key
+        estimateKey = currentKey
         blockedFee = if (fromReview && paymentFee?.isInsufficient == true) {
             currentEstimate?.openPayment?.networkFee?.tokenId?.let { it to feeBalance(it) }
         } else {

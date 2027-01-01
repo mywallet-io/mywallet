@@ -22,6 +22,8 @@ import io.mywallet.app_air.walletbasecontext.utils.withLocalizedNumbers
 import io.mywallet.app_air.walletcontext.utils.CoinUtils
 import io.mywallet.app_air.walletcore.DEFAULT_SWAP_VERSION
 import io.mywallet.app_air.walletcore.JSWebViewBridge
+import io.mywallet.app_air.walletcore.TONCOIN_TOKEN_ID
+import io.mywallet.app_air.walletcore.TON_USDT_TOKEN_ID
 import io.mywallet.app_air.walletcore.WalletCore
 import io.mywallet.app_air.walletcore.WalletEvent
 import io.mywallet.app_air.walletcore.balanceDecimalsCount
@@ -43,6 +45,7 @@ import io.mywallet.app_air.walletcore.moshi.MApiSwapCexEstimateResponse
 import io.mywallet.app_air.walletcore.moshi.MApiSwapDefaults
 import io.mywallet.app_air.walletcore.moshi.MApiSwapDefaultsRequest
 import io.mywallet.app_air.walletcore.moshi.MApiSwapEstimateErrorResponse
+import io.mywallet.app_air.walletcore.moshi.MApiSwapEstimateStartRequest
 import io.mywallet.app_air.walletcore.moshi.MApiSwapHistoryItem
 import io.mywallet.app_air.walletcore.moshi.MApiSwapHistoryItemStatus
 import io.mywallet.app_air.walletcore.moshi.MApiSwapMode
@@ -62,8 +65,11 @@ import java.math.BigInteger
 import java.math.MathContext
 import java.math.RoundingMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
@@ -76,12 +82,14 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 private const val NEAR_INTENTS_CEX_LABEL = "near-intents"
@@ -115,7 +123,7 @@ internal fun resolveNativeFeeGate(
     else -> NativeFeeGate.Ok
 }
 
-class SwapViewModel :
+class SwapViewModel(private val estimateDispatcher: CoroutineDispatcher = Dispatchers.IO) :
     ViewModel(),
     WalletCore.EventObserver,
     TokenTradeSwap {
@@ -157,6 +165,9 @@ class SwapViewModel :
 
     private var defaultTokensRequest: DefaultTokensRequest? = null
     private var didResolveDefaultTokens = false
+    private var lastSwapDefaultsRequest: MApiSwapDefaultsRequest? = null
+    private var isFormEdited = false
+    private var resolveDefaultTokensJob: Job? = null
     private val _defaultTokensAppliedFlow = MutableStateFlow(false)
 
     var preferCard = false
@@ -173,33 +184,42 @@ class SwapViewModel :
         resolveDefaultTokensIfNeeded()
     }
 
+    // Home opens this screen before balances and prices arrive, so the suggested pair follows
+    // them until the user edits the form.
     private fun resolveDefaultTokensIfNeeded() {
-        if (didResolveDefaultTokens) return
         val request = defaultTokensRequest ?: return
         val wallet = _walletStateFlow.value ?: return
         val account = AccountStore.activeAccount ?: return
-        didResolveDefaultTokens = true
 
         if (request.sendingToken != null && request.receivingToken != null) {
+            if (didResolveDefaultTokens) return
+            didResolveDefaultTokens = true
             applyDefaultTokens(request.sendingToken, request.receivingToken)
             return
         }
 
-        viewModelScope.launch {
+        // The form stays hidden until the first pair applies, so before that nothing the user did
+        // can be overwritten and every newer balance must replace the request in flight.
+        if (_defaultTokensAppliedFlow.value && isFormEdited) return
+        val defaultsRequest = swapDefaultsRequest(account, wallet, request)
+        if (defaultsRequest == lastSwapDefaultsRequest) return
+        lastSwapDefaultsRequest = defaultsRequest
+
+        resolveDefaultTokensJob?.cancel()
+        resolveDefaultTokensJob = viewModelScope.launch {
+            val isUpdate = _defaultTokensAppliedFlow.value
             val defaults = try {
-                WalletCore.call(
-                    ApiMethod.Swap.ResolveSwapDefaults(
-                        swapDefaultsRequest(account, wallet, request)
-                    )
-                )
+                WalletCore.call(ApiMethod.Swap.ResolveSwapDefaults(defaultsRequest))
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
+                if (isUpdate) return@launch
                 MApiSwapDefaults(request.sendingToken, request.receivingToken)
             }
+            if (isUpdate && isFormEdited) return@launch
             val currentWallet = _walletStateFlow.value
             if (currentWallet == null || currentWallet.accountId != wallet.accountId) {
-                didResolveDefaultTokens = false
+                lastSwapDefaultsRequest = null
                 resolveDefaultTokensIfNeeded()
                 return@launch
             }
@@ -207,9 +227,22 @@ class SwapViewModel :
             val assetsMap = currentWallet.assetsMap
             applyDefaultTokens(
                 request.sendingToken ?: defaults.tokenIn?.let { assetsMap[it.tokenId] ?: it },
-                request.receivingToken ?: defaults.tokenOut?.let { assetsMap[it.tokenId] ?: it }
+                request.receivingToken ?: defaults.tokenOut?.let { assetsMap[it.tokenId] ?: it },
+                replace = isUpdate
             )
         }
+    }
+
+    // The form may hold a token picked from the fallback list; the catalog's entry with the same id
+    // carries the metadata the transfer needs.
+    private fun refreshInputTokens() {
+        val assetsMap = _walletStateFlow.value?.assetsMap ?: return
+        val state = _inputStateFlow.value
+        val tokenToSend = state.tokenToSend?.let { assetsMap[it.tokenId] ?: it }
+        val tokenToReceive = state.tokenToReceive?.let { assetsMap[it.tokenId] ?: it }
+        if (tokenToSend == state.tokenToSend && tokenToReceive == state.tokenToReceive) return
+        _inputStateFlow.value =
+            state.copy(tokenToSend = tokenToSend, tokenToReceive = tokenToReceive)
     }
 
     private fun swapDefaultsRequest(
@@ -236,16 +269,84 @@ class SwapViewModel :
         )
     }
 
-    private fun applyDefaultTokens(tokenToSend: MApiSwapAsset?, tokenToReceive: MApiSwapAsset?) {
+    private fun applyDefaultTokens(
+        tokenToSend: MApiSwapAsset?,
+        tokenToReceive: MApiSwapAsset?,
+        replace: Boolean = false
+    ) {
         val state = _inputStateFlow.value
-        val resolvedTokenToSend = state.tokenToSend ?: tokenToSend
+        val pickedTokenToSend = state.tokenToSend?.takeUnless { replace }
+        val pickedTokenToReceive = state.tokenToReceive?.takeUnless { replace }
+        var resolvedTokenToSend = pickedTokenToSend ?: tokenToSend
+        var resolvedTokenToReceive = pickedTokenToReceive ?: tokenToReceive
+        val repeatedTokenId = resolvedTokenToSend?.tokenId
+        if (repeatedTokenId != null && repeatedTokenId == resolvedTokenToReceive?.tokenId) {
+            // The user's pick stays, and the default token it replaced moves to the other side
+            if (pickedTokenToReceive != null) {
+                resolvedTokenToSend = tokenToReceive?.takeIf { it.tokenId != repeatedTokenId }
+            } else {
+                resolvedTokenToReceive = tokenToSend?.takeIf { it.tokenId != repeatedTokenId }
+            }
+        }
         _inputStateFlow.value = state.copy(
             tokenToSend = resolvedTokenToSend,
             tokenToSendMaxAmount = maxAvailableAmount(resolvedTokenToSend),
-            tokenToReceive = state.tokenToReceive ?: tokenToReceive,
+            tokenToReceive = resolvedTokenToReceive,
             isFromAmountMax = false
         )
         _defaultTokensAppliedFlow.value = true
+    }
+
+    /** Screen opening **/
+
+    private var isOpeningReported = false
+    private var hasEstimateAnswered = false
+    private val _unavailablePairFlow = MutableStateFlow<MApiSwapEstimateStartRequest?>(null)
+
+    /**
+     * Tells the backend about the opening, once per model however often the screen calls it. While the first balances
+     * load the pair is a stand-in, so it is left out, and the backend counts the opening as made during the load.
+     */
+    fun onScreenShown() {
+        if (isOpeningReported) return
+        isOpeningReported = true
+        val areBalancesLoaded =
+            AccountStore.activeAccount?.let(BalanceStore::hasLoadedBalances) == true
+        viewModelScope.launch {
+            // A screen closed while the wallet loads has been opened all the same
+            withContext(NonCancellable) {
+                val pair = if (areBalancesLoaded) {
+                    awaitOpeningPair()
+                } else {
+                    MApiSwapEstimateStartRequest(from = null, to = null)
+                }
+                val answer = try {
+                    WalletCore.call(ApiMethod.Swap.StartSwapEstimate(pair))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return@withContext
+                }
+                if (answer.isAvailable == false && !hasEstimateAnswered) {
+                    _unavailablePairFlow.value = pair
+                }
+            }
+        }
+    }
+
+    /** Always a full pair, as the backend reads a missing one as balances that still load. */
+    private suspend fun awaitOpeningPair(): MApiSwapEstimateStartRequest {
+        withTimeoutOrNull(DEFAULT_TOKENS_TIMEOUT) {
+            _defaultTokensAppliedFlow.first { it }
+        }
+        val input = _inputStateFlow.value
+        val from = (input.tokenToSend ?: defaultTokensRequest?.sendingToken)?.tokenId
+        val to = (input.tokenToReceive ?: defaultTokensRequest?.receivingToken)?.tokenId
+        return if (from != null && to != null) {
+            MApiSwapEstimateStartRequest(from, to)
+        } else {
+            MApiSwapEstimateStartRequest(from = TONCOIN_TOKEN_ID, to = TON_USDT_TOKEN_ID)
+        }
     }
 
     /** Tokens UI State **/
@@ -381,6 +482,7 @@ class SwapViewModel :
 
     override fun tokenToSendSetMaxAmount() {
         val token = _inputStateFlow.value.tokenToSend ?: return
+        isFormEdited = true
         val available = calcSwapMaxBalance(fallbackToMax = true)
         _inputStateFlow.value = _inputStateFlow.value.copy(
             tokenToSendMaxAmount = available.toString(
@@ -397,6 +499,7 @@ class SwapViewModel :
     }
 
     override fun onTokenToSendAmountInput(amount: CharSequence?) {
+        if (!amount.isNullOrEmpty()) isFormEdited = true
         val state = _inputStateFlow.value
         _inputStateFlow.value = state.copy(
             amount = amount?.toString(),
@@ -406,6 +509,7 @@ class SwapViewModel :
     }
 
     override fun onTokenToReceiveAmountInput(amount: CharSequence?) {
+        if (!amount.isNullOrEmpty()) isFormEdited = true
         val state = _inputStateFlow.value
         _inputStateFlow.value = state.copy(
             amount = amount?.toString(),
@@ -426,6 +530,7 @@ class SwapViewModel :
     }
 
     override fun setTokenToSend(asset: IApiToken) {
+        isFormEdited = true
         val state = _inputStateFlow.value
         val keepReverse = state.reverse && (asset.mBlockchain?.canSwapByBuyAmount ?: false)
         val amount = if (keepReverse) state.amount else sellAmount(state)
@@ -455,15 +560,29 @@ class SwapViewModel :
 
     /** A new buy token is quoted from the sell amount, even after the user entered a buy amount */
     override fun setTokenToReceive(asset: IApiToken?) {
+        isFormEdited = true
         val state = _inputStateFlow.value
-        _inputStateFlow.value = state.copy(
-            tokenToReceive = asset,
-            amount = sellAmount(state),
-            reverse = false
-        )
+        val amount = sellAmount(state)
+        if (asset == null || asset.tokenId != state.tokenToSend?.tokenId) {
+            _inputStateFlow.value = state.copy(
+                tokenToReceive = asset,
+                amount = amount,
+                reverse = false
+            )
+        } else {
+            _inputStateFlow.value = state.copy(
+                tokenToSend = state.tokenToReceive,
+                tokenToSendMaxAmount = maxAvailableAmount(state.tokenToReceive),
+                tokenToReceive = asset,
+                amount = amount,
+                reverse = false,
+                isFromAmountMax = false
+            )
+        }
     }
 
     fun setAmount(amount: BigDecimal) {
+        isFormEdited = true
         _inputStateFlow.value = _inputStateFlow.value.copy(
             amount = amount.toPlainString(),
             reverse = false
@@ -471,6 +590,7 @@ class SwapViewModel :
     }
 
     fun setBuyingAmount(amount: Double) {
+        isFormEdited = true
         _inputStateFlow.value = _inputStateFlow.value.copy(
             amount = BigDecimal.valueOf(amount).toPlainString(),
             reverse = true
@@ -478,6 +598,7 @@ class SwapViewModel :
     }
 
     fun swapTokens() {
+        isFormEdited = true
         val state = _inputStateFlow.value
         val newAmount =
             if (state.isCex) {
@@ -517,6 +638,7 @@ class SwapViewModel :
     private companion object {
         private const val TIME_LIMIT = 1000L
         private const val DELAY_NORMAL = 1500L
+        private const val DEFAULT_TOKENS_TIMEOUT = 10000L
         private const val DELAY_ERROR = 1000L
         private const val DELAY_ERROR_MAX = 32000L
 
@@ -536,6 +658,16 @@ class SwapViewModel :
         private fun estimateRetryDelay(failedAttempts: Int): Long {
             val doublings = minOf(maxOf(failedAttempts - 1, 0), DELAY_ERROR_MAX_SAFE_DOUBLINGS)
             return minOf(DELAY_ERROR * (1L shl doublings), DELAY_ERROR_MAX)
+        }
+
+        /**
+         * Whether asking again with the same input and balances gets the same refusal. The quote on screen also shapes a
+         * request, so a refusal that followed one is checked once more without it.
+         */
+        private fun isFinalRefusal(response: SwapEstimateResponse): Boolean {
+            val previous = response.request.prevEst
+            return response.error == MBridgeError.Type.TOO_SMALL_AMOUNT &&
+                previous?.dex == null && previous?.cex == null && previous?.swapRoute == null
         }
     }
 
@@ -567,7 +699,7 @@ class SwapViewModel :
             // A form nobody is looking at has no quote to keep fresh. The estimate already on screen
             // stays as it is, and the loop starts over from the same inputs on the way back.
             if (!isAppInForeground) return
-            val scope = CoroutineScope(Dispatchers.IO)
+            val scope = CoroutineScope(estimateDispatcher)
             subscriptionScope = scope
             scope.launch {
                 val currentTime = System.currentTimeMillis()
@@ -579,6 +711,8 @@ class SwapViewModel :
                 // restarts it whenever they change - so the run of failures is scoped to the
                 // request that produced it and an edit always starts over at the full rate.
                 var failedAttempts = 0
+                // A balance the input does not depend on may have changed since `state` was emitted
+                var wallet = _walletStateFlow.value ?: state.wallet
 
                 while (isActive) {
                     lastSimulationTime = System.currentTimeMillis()
@@ -610,7 +744,7 @@ class SwapViewModel :
                                 state.nativeTokenToSend?.decimals ?: 0
                             ),
                             tokenToReceive = tokenToReceive,
-                            wallet = state.wallet,
+                            wallet = wallet,
                             amount = if (state.isFromAmountMax) {
                                 if (
                                     (state.isCex && !canQuoteCrossChainDex) ||
@@ -663,6 +797,8 @@ class SwapViewModel :
                             }
 
                             _simulatedSwapFlow.value = response
+                            hasEstimateAnswered = true
+                            _unavailablePairFlow.value = null
                             val available = calcSwapMaxBalance(fallbackToMax = true)
                             _inputStateFlow.value = _inputStateFlow.value.copy(
                                 tokenToSendMaxAmount = available.toString(
@@ -695,6 +831,14 @@ class SwapViewModel :
 
                         if (shouldRequoteNow) {
                             continue
+                        } else if (isFinalRefusal(response)) {
+                            _walletStateFlow.first {
+                                it != null && it.balances != wallet.balances
+                            }
+                            // A balance the input depends on also restarts the loop, which cancels this one meanwhile
+                            delay(DELAY_ERROR)
+                            wallet = _walletStateFlow.filterNotNull().first()
+                            failedAttempts = 0
                         } else if (response.error != null) {
                             failedAttempts++
                             delay(estimateRetryDelay(failedAttempts))
@@ -815,7 +959,7 @@ class SwapViewModel :
     data class ButtonState(val status: ButtonStatus, val title: String = "")
 
     val uiStatusFlow: Flow<UiStatus> =
-        combine(uiInputStateFlow, simulatedSwapFlow, this::getUiState)
+        combine(uiInputStateFlow, simulatedSwapFlow, _unavailablePairFlow, this::getUiState)
 
     private val hintInputFlow = combine(uiInputStateFlow, simulatedSwapFlow) { state, est ->
         state to est?.takeIf { it.request.key == state.key }
@@ -880,8 +1024,12 @@ class SwapViewModel :
         )
     }
 
-    private fun getUiState(assets: SwapUiInputState, est: SwapEstimateResponse?): UiStatus {
-        val buttonState = getButtonState(assets, est)
+    private fun getUiState(
+        assets: SwapUiInputState,
+        est: SwapEstimateResponse?,
+        unavailablePair: MApiSwapEstimateStartRequest?
+    ): UiStatus {
+        val buttonState = getButtonState(assets, est, unavailablePair)
         val isEstimateStale = est?.let { it.request.key != assets.key } ?: true
 
         return UiStatus(
@@ -896,7 +1044,11 @@ class SwapViewModel :
         )
     }
 
-    private fun getButtonState(state: SwapUiInputState, est: SwapEstimateResponse?): ButtonState {
+    private fun getButtonState(
+        state: SwapUiInputState,
+        est: SwapEstimateResponse?,
+        unavailablePair: MApiSwapEstimateStartRequest?
+    ): ButtonState {
         val tokenToSend = state.tokenToSend ?: return ButtonState(
             ButtonStatus.WaitToken,
             LocaleController.getString("Select Token")
@@ -906,6 +1058,28 @@ class SwapViewModel :
             ButtonStatus.WaitToken,
             LocaleController.getString("Select Token")
         )
+
+        // A route also sends its later hops, so the wallet of each hop's chain counts
+        val hops = est?.takeIf { it.request.key == state.key }?.swapRoute?.value?.hops.orEmpty()
+        val sendChains = listOfNotNull(tokenToSend.mBlockchain?.name) +
+            hops.map { it.from.substringBefore(':') }
+        val byChain = AccountStore.activeAccount?.byChain
+        if (sendChains.any { byChain?.get(it)?.isMultisig == true }) {
+            return ButtonState(
+                ButtonStatus.Error,
+                LocaleController.getString("Multisig sending disabled")
+            )
+        }
+
+        if (unavailablePair != null &&
+            unavailablePair.from == tokenToSend.tokenId &&
+            unavailablePair.to == tokenToReceive.tokenId
+        ) {
+            return ButtonState(
+                ButtonStatus.Error,
+                LocaleController.getString("Unsupported Pair")
+            )
+        }
 
         val inputAmount = state.amount ?: return ButtonState(
             ButtonStatus.WaitAmount,
@@ -1405,8 +1579,8 @@ class SwapViewModel :
         // could not price it leaves the fee unknown rather than the route's estimate
         val fee: BigInteger?
         val realFee: BigInteger?
+        val draft = if (firstHop.isCex) checkDepositFee(request) else null
         if (firstHop.isCex) {
-            val draft = checkDepositFee(request)
             fee = draft?.fullNativeFee
             realFee = draft?.realNativeFee
         } else {
@@ -1424,14 +1598,12 @@ class SwapViewModel :
                 error = if (fee == null) MBridgeError.Type.UNKNOWN else null,
                 debugSummary = quote.value.debug?.summary,
                 // The confirmation shows the deposit's fee among the route's fees by chain
-                swapRoute = if (firstHop.isCex && fee != null) {
+                swapRoute = draft?.chargedNativeFee?.let {
                     quote.withNetworkFee(
                         request.tokenToSendChain.name,
-                        CoinUtils.toBigDecimal(fee, nativeDecimals)
+                        CoinUtils.toBigDecimal(it, nativeDecimals)
                     )
-                } else {
-                    quote
-                }
+                } ?: quote
             )
         )
     }
@@ -1535,6 +1707,10 @@ class SwapViewModel :
         var isSwapSubmitCalled = false
         var buildReadKey = false
         try {
+            if (!tokenToSend.isBlockchainNative && tokenToSend.tokenAddress.isNullOrBlank()) {
+                failUnexpectedSubmission("missing token address")
+                return
+            }
             AuthStore.awaitSecretMigrations()
             val accountTonAddress = estimate.request.wallet.tonAddress ?: run {
                 failUnexpectedSubmission("missing TON history address")
@@ -1558,6 +1734,8 @@ class SwapViewModel :
                         enclaveToken,
                         MApiSwapBuildRequest.fromEstimate(
                             dex = dex,
+                            from = tokenToSend.tokenId,
+                            to = tokenToReceive.tokenId,
                             fromAddress = fromAddress,
                             historyAddress = accountTonAddress,
                             toAddress = estimate.request.wallet.addressByChain[
@@ -1612,10 +1790,10 @@ class SwapViewModel :
                             id = buildId,
                             timestamp = System.currentTimeMillis(),
                             lt = null,
-                            from = dex.from,
+                            from = tokenToSend.tokenId,
                             fromAddress = fromAddress,
                             fromAmount = dex.fromAmount,
-                            to = dex.to,
+                            to = tokenToReceive.tokenId,
                             toAmount = dex.toAmount,
                             networkFee = dex.realNetworkFeeValue ?: dex.networkFeeValue,
                             swapFee = dex.swapFee,
@@ -1948,6 +2126,8 @@ class SwapViewModel :
                 resolveDefaultTokensIfNeeded()
             }
 
+            WalletEvent.TokensChanged -> resolveDefaultTokensIfNeeded()
+
             WalletEvent.NetworkConnected,
 
             WalletEvent.NetworkDisconnected -> {
@@ -2013,6 +2193,7 @@ class SwapViewModel :
 
         TokenStore.swapAssetsFlow.filterNotNull().onEach {
             _walletStateFlow.value = createWalletState()
+            refreshInputTokens()
             resolveDefaultTokensIfNeeded()
         }.launchIn(viewModelScope)
 

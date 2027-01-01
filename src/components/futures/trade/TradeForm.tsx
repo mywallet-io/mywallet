@@ -27,6 +27,7 @@ import {
   hasPerpsAmount,
   isPerpsAmountEqual,
   isPerpsNumber,
+  isPerpsTradeReducing,
   isRetryablePerpsPreviewError,
   PERPS_AMOUNT_DECIMALS,
 } from '../../../global/helpers/perps';
@@ -168,13 +169,14 @@ function TradeForm({
   const bodyRef = useRef<HTMLDivElement>();
   const footerRef = useRef<HTMLDivElement>();
   const lastNoticeRef = useRef<string>();
+  const lastNetworkFeeRef = useRef<{ fundingValue: string; fee: ReturnType<typeof getPerpsPaymentFee> }>();
   const isMarginReturnedRef = useRef(false);
 
   const [isLeverageModalOpen, openLeverageModal, closeLeverageModal] = useFlag();
   const [isPickerOpen, openPicker, closePicker] = useFlag();
 
   const {
-    kind, side, amount, leverage, preview, fundingError, isPreparing, isPreviewLoading, isFundingLoading,
+    kind, side, amount, leverage, preview, isPreparing, isPreviewLoading,
   } = trade;
   const isMargin = kind === 'margin';
   const isEdit = kind === 'edit' || isMargin;
@@ -187,7 +189,10 @@ function TradeForm({
   const isValidAmount = isPerpsNumber(amount);
   const hasAmount = isValidAmount && hasPerpsAmount(amount);
   // A lower target hides the picker even before the estimate determines the proceeds.
-  const isReducing = isAmountChanged && isValidAmount && Big(amount).lt(trade.currentAmount!);
+  const isReducing = isPerpsTradeReducing(trade);
+  // A wallet balance that cannot be read must not keep the user in a position
+  const fundingError = isReducing ? undefined : trade.fundingError;
+  const isFundingLoading = !isReducing && trade.isFundingLoading;
   const depositAsset = trade.depositTokenId && !isReducing
     ? depositAssets?.find((item) => item.tokenId === trade.depositTokenId)
     : undefined;
@@ -304,6 +309,14 @@ function TradeForm({
     && (isAwaitingEditEstimate ? isMarginReturnedRef.current : !isRemovalOverLimit);
   const hasNotice = Boolean(fundingBlock || error || fundingError || isFeeInsufficient || keptNotice);
   const fundingValue = trade.depositTokenId ?? trade.fundingSource ?? 'bridge';
+  // The line of the fee stays while the next estimate of the same payment loads, so the form does not jump. A smaller
+  // amount is not paid for.
+  const isAwaitingEstimate = isEdit ? isAwaitingEditEstimate
+    : hasAmount && !hasOpenPreview && !error && !fundingBlock;
+  const keptNetworkFee = isAwaitingEstimate && !isReducing && lastNetworkFeeRef.current?.fundingValue === fundingValue
+    ? lastNetworkFeeRef.current.fee : undefined;
+  const shownNetworkFee = networkFee ?? keptNetworkFee;
+  lastNetworkFeeRef.current = { fundingValue, fee: shownNetworkFee };
 
   // A token that pays through a route pays for an open or an increase, and for no change of the margin alone
   const fundingAssets = useMemo(
@@ -330,7 +343,7 @@ function TradeForm({
       ),
     };
   }, [lang, spendableUsdc, tokensByTokenId, baseCurrency, currencyRates]);
-  const canPickFunding = !isReducing && !isPreparing && (
+  const canPickFunding = !isReducing && (
     (Boolean(pickerBalance) && fundingValue !== 'balance')
     || pickerTokens.some(({ tokenId }) => getWalletFundingValue(tokenId) !== fundingValue)
   );
@@ -748,22 +761,31 @@ function TradeForm({
       const isTokenUnit = inputSymbol === payToken.symbol || (currency.code === 'USD' && payToken.symbol === 'USDC');
       amountText = isTokenUnit ? currencyValue : `${formatCurrencyExact(currencyValue, inputSymbol)} ·`;
     }
-    const feeText = networkFee && (networkFee.tokenId === ARBITRUM_USDC_MAINNET.tokenId
-      ? formatPerpsUsdcFeeRounded(networkFee.amount)
-      : formatPerpsTokenEstimate(networkFee.symbol, networkFee.amount));
 
     return (
       <TradeCounterRow
         token={payToken}
         label={lang(isPaying ? 'You Pay' : 'You Pay or Receive')}
         amount={amountText}
-        fee={feeText && isolateLtr(lang, `+ ${feeText}`)}
-        isFeeInsufficient={isFeeInsufficient}
         symbol={payToken.symbol}
         isLabelMuted={!isPaying}
         hasCaret={canPickFunding}
-        onClick={canPickFunding ? openPicker : undefined}
+        onClick={!isPreparing && canPickFunding ? openPicker : undefined}
       />
+    );
+  }
+
+  function renderNetworkFee() {
+    if (!shownNetworkFee || fundingBlock) return undefined;
+
+    const { tokenId, symbol: feeSymbol, amount: feeAmount, isInsufficient } = shownNetworkFee;
+    const feeText = tokenId === ARBITRUM_USDC_MAINNET.tokenId
+      ? formatPerpsUsdcFeeRounded(feeAmount) : formatPerpsTokenEstimate(feeSymbol, feeAmount);
+
+    return (
+      <div className={buildClassName(styles.networkFee, isInsufficient && styles.networkFeeError)}>
+        {lang('$fee_value', { fee: isolateLtr(lang, `~ ${feeText}`) })}
+      </div>
     );
   }
 
@@ -828,6 +850,7 @@ function TradeForm({
               onClear={handleClearClick}
             />
             {renderDetails()}
+            {renderNetworkFee()}
             {renderErrorNotice()}
             {isMargin && isReducing && hasAmount && !error && !keptNotice && (
               <TradeNotice message={lang('PerpsMarginRemovalWarning')} className={styles.errorNotice} />
@@ -865,7 +888,7 @@ function TradeForm({
               {fundingBlock?.buttonText ?? (
                 error === 'PerpsInsufficientBalance' || error === 'PerpsInsufficientUsdc'
                   ? lang('Not Enough %symbol%', { symbol: ARBITRUM_USDC_MAINNET.symbol })
-                  : lang('Review')
+                  : lang('Continue')
               )}
             </Button>
           </div>
